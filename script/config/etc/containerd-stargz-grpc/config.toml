@@ -8,3 +8,8 @@
 [cri_keychain]
 enable_keychain = true
 image_service_path = "/run/containerd/containerd.sock"
+
+# Accounts for the contents of the on-disk blob cache and exports the occupancy
+# as Prometheus metrics. Observation only: nothing is evicted or limited.
+#[cache_accounting]
+#enable = true

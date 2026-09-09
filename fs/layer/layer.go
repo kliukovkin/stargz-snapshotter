@@ -35,6 +35,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/reference"
 	"github.com/containerd/log"
 	"github.com/containerd/stargz-snapshotter/cache"
+	"github.com/containerd/stargz-snapshotter/cache/accounting"
 	"github.com/containerd/stargz-snapshotter/estargz"
 	"github.com/containerd/stargz-snapshotter/estargz/zstdchunked"
 	"github.com/containerd/stargz-snapshotter/fs/config"
@@ -141,6 +142,7 @@ type Resolver struct {
 	metadataStore           metadata.Store
 	overlayOpaqueType       OverlayOpaqueType
 	additionalDecompressors func(context.Context, source.RegistryHosts, reference.Spec, ocispec.Descriptor) []metadata.Decompressor
+	accountant              cache.Accountant
 }
 
 // NewResolver returns a new layer resolver.
@@ -181,6 +183,8 @@ func NewResolver(root string, backgroundTaskManager *task.BackgroundTaskManager,
 		return nil, err
 	}
 
+	accountant := newAccountant(root, cfg)
+
 	return &Resolver{
 		rootDir:                 root,
 		resolver:                remote.NewResolver(cfg.BlobConfig, resolveHandlers),
@@ -193,10 +197,33 @@ func NewResolver(root string, backgroundTaskManager *task.BackgroundTaskManager,
 		metadataStore:           metadataStore,
 		overlayOpaqueType:       overlayOpaqueType,
 		additionalDecompressors: additionalDecompressors,
+		accountant:              accountant,
 	}, nil
 }
 
-func newCache(root string, cacheType string, cfg config.Config) (cache.BlobCache, error) {
+// newAccountant sets up the blob cache accounting index, if it is enabled.
+//
+// A failure here is reported but not fatal: accounting is observation-only,
+// and refusing to start the snapshotter because occupancy cannot be measured
+// would be a worse outcome than running without the measurement.
+func newAccountant(root string, cfg config.Config) cache.Accountant {
+	if !cfg.CacheAccounting.Enable {
+		return nil
+	}
+	index, err := accounting.New(accounting.Config{
+		Root:          root,
+		FlushInterval: time.Duration(cfg.CacheAccounting.FlushIntervalSec) * time.Second,
+		QueueSize:     cfg.CacheAccounting.QueueSize,
+		ForceRebuild:  cfg.CacheAccounting.RebuildOnStart,
+	})
+	if err != nil {
+		log.L.WithError(err).Error("failed to enable cache accounting; cache occupancy will not be reported")
+		return nil
+	}
+	return index
+}
+
+func newCache(root string, cacheType string, cfg config.Config, accountant cache.Accountant) (cache.BlobCache, error) {
 	if cacheType == memoryCacheType {
 		return cache.NewMemoryCache(), nil
 	}
@@ -236,6 +263,7 @@ func newCache(root string, cacheType string, cfg config.Config) (cache.BlobCache
 		cachePath,
 		cache.DirectoryCacheConfig{
 			SyncAdd:      dcc.SyncAdd,
+			Accountant:   accountant,
 			DataCache:    dCache,
 			FdCache:      fCache,
 			BufPool:      bufPool,
@@ -285,7 +313,7 @@ func (r *Resolver) Resolve(ctx context.Context, hosts source.RegistryHosts, refs
 		}
 	}()
 
-	fsCache, err := newCache(filepath.Join(r.rootDir, "fscache"), r.config.FSCacheType, r.config)
+	fsCache, err := newCache(filepath.Join(r.rootDir, "fscache"), r.config.FSCacheType, r.config, r.accountant)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fs cache: %w", err)
 	}
@@ -367,7 +395,7 @@ func (r *Resolver) resolveBlob(ctx context.Context, hosts source.RegistryHosts, 
 		r.blobCacheMu.Unlock()
 	}
 
-	httpCache, err := newCache(filepath.Join(r.rootDir, "httpcache"), r.config.HTTPCacheType, r.config)
+	httpCache, err := newCache(filepath.Join(r.rootDir, "httpcache"), r.config.HTTPCacheType, r.config, r.accountant)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create http cache: %w", err)
 	}

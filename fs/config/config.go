@@ -92,6 +92,9 @@ type Config struct {
 	// FuseConfig is configurations for FUSE fs.
 	FuseConfig `toml:"fuse" json:"fuse"`
 
+	// CacheAccounting is config for accounting the contents of the on-disk blob cache.
+	CacheAccounting CacheAccountingConfig `toml:"cache_accounting" json:"cache_accounting"`
+
 	// ResolveResultEntry is a deprecated field.
 	ResolveResultEntry int `toml:"resolve_result_entry" json:"resolve_result_entry"` // deprecated
 }
@@ -150,6 +153,32 @@ type DirectoryCacheConfig struct {
 
 	// FadvDontNeed forcefully clean fscache pagecache for saving memory. Default is false.
 	FadvDontNeed bool `toml:"fadv_dontneed" json:"fadv_dontneed"`
+}
+
+// CacheAccountingConfig is configuration for the index that accounts for the
+// contents of the on-disk blob cache.
+//
+// The index records what the cache holds so that occupancy can be reported.
+// It never removes cached data and never limits how much the cache may hold.
+type CacheAccountingConfig struct {
+	// Enable turns on the accounting index and the cache occupancy metrics.
+	// Default is false.
+	Enable bool `toml:"enable" json:"enable"`
+
+	// FlushIntervalSec is how often (in seconds) queued index updates are
+	// committed. Updates not yet committed when the process dies are lost
+	// and recovered by the next rebuild scan. Default is 5.
+	FlushIntervalSec int64 `toml:"flush_interval_sec" json:"flush_interval_sec"`
+
+	// QueueSize is the depth of the index update queue. Updates are
+	// dropped, never waited on, when it is full, so that accounting cannot
+	// slow down a cache read or write. Default is 8192.
+	QueueSize int `toml:"queue_size" json:"queue_size"`
+
+	// RebuildOnStart forces the index to be rebuilt by scanning the cache
+	// tree at startup, instead of only when it is missing, unusable, or
+	// inconsistent with the tree. Default is false.
+	RebuildOnStart bool `toml:"rebuild_on_start" json:"rebuild_on_start"`
 }
 
 // FuseConfig is configuration for FUSE fs.

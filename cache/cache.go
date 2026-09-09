@@ -65,6 +65,29 @@ type DirectoryCacheConfig struct {
 
 	// FadvDontNeed forcefully clean fscache pagecache for saving memory.
 	FadvDontNeed bool
+
+	// Accountant, if non-nil, is notified about the contents of the cache
+	// directory as they change. It is observation-only: nothing in this
+	// package consults it, and a slow or failing accountant must not be
+	// able to affect the cache.
+	Accountant Accountant
+}
+
+// Accountant records what the cache holds on disk. All methods take absolute
+// paths, are called from the cache data path, and must not block.
+type Accountant interface {
+	// Added reports a chunk of the given size committed at path.
+	Added(path string, size int64)
+
+	// Accessed reports a read of the chunk cached at path.
+	Accessed(path string)
+
+	// RemovedAll reports that dir and everything under it is gone.
+	RemovedAll(dir string)
+
+	// Pin reports that a fetch of the chunk that will be cached at path is
+	// in flight, and returns the function that reports it finished.
+	Pin(path string) (unpin func())
 }
 
 // TODO: contents validation.
@@ -178,6 +201,7 @@ func NewDirectoryCache(directory string, config DirectoryCacheConfig) (BlobCache
 		bufPool:      bufPool,
 		direct:       config.Direct,
 		fadvDontNeed: config.FadvDontNeed,
+		accountant:   config.Accountant,
 	}
 	dc.syncAdd = config.SyncAdd
 	return dc, nil
@@ -196,6 +220,7 @@ type directoryCache struct {
 	syncAdd      bool
 	direct       bool
 	fadvDontNeed bool
+	accountant   Accountant
 
 	closed   bool
 	closedMu sync.Mutex
@@ -214,6 +239,7 @@ func (dc *directoryCache) Get(key string, opts ...Option) (Reader, error) {
 	if !dc.direct && !opt.direct {
 		// Get data from memory
 		if b, done, ok := dc.cache.Get(key); ok {
+			dc.accessed(key)
 			return &reader{
 				ReaderAt: bytes.NewReader(b.(*bytes.Buffer).Bytes()),
 				closeFunc: func() error {
@@ -225,6 +251,7 @@ func (dc *directoryCache) Get(key string, opts ...Option) (Reader, error) {
 
 		// Get data from disk. If the file is already opened, use it.
 		if f, done, ok := dc.fileCache.Get(key); ok {
+			dc.accessed(key)
 			return &reader{
 				ReaderAt: f.(*os.File),
 				closeFunc: func() error {
@@ -238,9 +265,13 @@ func (dc *directoryCache) Get(key string, opts ...Option) (Reader, error) {
 	// Open the cache file and read the target region
 	// TODO: If the target cache is write-in-progress, should we wait for the completion
 	//       or simply report the cache miss?
-	file, err := os.Open(dc.cachePath(key))
+	cachePath := dc.cachePath(key)
+	file, err := os.Open(cachePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open blob file for %q: %w", key, err)
+	}
+	if dc.accountant != nil {
+		dc.accountant.Accessed(cachePath)
 	}
 
 	// If "direct" option is specified, do not cache the file on memory.
@@ -291,9 +322,12 @@ func (dc *directoryCache) Add(key string, opts ...Option) (Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The chunk is in flight until this writer is committed or aborted.
+	unpin := dc.pin(key)
 	w := &writer{
 		WriteCloser: wip,
 		commitFunc: func() error {
+			defer unpin()
 			if dc.isClosed() {
 				return fmt.Errorf("cache is already closed")
 			}
@@ -314,9 +348,25 @@ func (dc *directoryCache) Add(key string, opts ...Option) (Writer, error) {
 				}
 			}
 
-			return os.Rename(wip.Name(), c)
+			// Take the size from the open descriptor before the
+			// rename, so that accounting costs an fstat rather
+			// than a fresh lookup of the committed path.
+			var size int64
+			if dc.accountant != nil {
+				if fi, err := wip.Stat(); err == nil {
+					size = fi.Size()
+				}
+			}
+			if err := os.Rename(wip.Name(), c); err != nil {
+				return err
+			}
+			if dc.accountant != nil {
+				dc.accountant.Added(c, size)
+			}
+			return nil
 		},
 		abortFunc: func() error {
+			defer unpin()
 			return os.Remove(wip.Name())
 		},
 	}
@@ -383,6 +433,9 @@ func (dc *directoryCache) Close() error {
 		return nil
 	}
 	dc.closed = true
+	if dc.accountant != nil {
+		dc.accountant.RemovedAll(dc.directory)
+	}
 	return os.RemoveAll(dc.directory)
 }
 
@@ -391,6 +444,19 @@ func (dc *directoryCache) isClosed() bool {
 	closed := dc.closed
 	dc.closedMu.Unlock()
 	return closed
+}
+
+func (dc *directoryCache) accessed(key string) {
+	if dc.accountant != nil {
+		dc.accountant.Accessed(dc.cachePath(key))
+	}
+}
+
+func (dc *directoryCache) pin(key string) (unpin func()) {
+	if dc.accountant == nil {
+		return func() {}
+	}
+	return dc.accountant.Pin(dc.cachePath(key))
 }
 
 func (dc *directoryCache) cachePath(key string) string {

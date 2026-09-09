@@ -284,6 +284,32 @@ If stargz-snapshotter's memory consumption is too large because of the `memory` 
 metadata_store = "db"
 ```
 
+## Cache accounting
+
+Stargz Snapshotter keeps two on-disk caches under its root: `httpcache` (compressed contents fetched from the registry) and `fscache` (uncompressed file contents). Neither is reported anywhere, so how much disk they are holding can only be answered by walking the tree.
+
+Cache accounting is an opt-in, observation-only index over those two trees. It records the size and the last observed access time of each cached chunk and exposes the totals as Prometheus metrics. It does not evict anything, does not limit how large the cache may grow, and does not change when or whether a chunk is fetched, cached or served.
+
+```toml
+[cache_accounting]
+enable = true
+```
+
+Two properties are worth knowing about:
+
+- **Recency comes from the index, not from the filesystem.** File atime cannot answer "when was this chunk last read": nodes are commonly mounted `noatime` or `relatime`, and reads served from the in-memory data cache or the fd cache never reach the file at all. The index therefore records the last access *it observed*. After a rebuild scan every chunk starts out looking equally recent.
+- **Accounting never blocks the cache.** Updates go to a bounded queue and are dropped when it is full rather than waited on. Dropped updates, or an unclean shutdown, leave the recorded occupancy below the truth until the next rebuild.
+
+The index lives in `cache-accounting.db` under the snapshotter root. It is rebuilt by scanning the cache tree when it is missing, unusable, or when the set of cache directories it knows about does not match what is on disk - which is also how an existing installation gets an index the first time accounting is enabled. A scan of a large cache takes a while, so it runs in the background and the snapshotter starts normally while it proceeds. Set `rebuild_on_start = true` to force a scan on every start.
+
+```toml
+[cache_accounting]
+enable = true
+flush_interval_sec = 5   # how often queued updates are committed
+queue_size = 8192        # depth of the update queue
+rebuild_on_start = false # always rescan the cache tree at startup
+```
+
 ## Make your remote snapshotter
 
 It isn't difficult for you to implement your remote snapshotter using [our general snapshotter package](/snapshot) without considering the protocol between that and containerd.
