@@ -295,12 +295,25 @@ Cache accounting is an opt-in, observation-only index over those two trees. It r
 enable = true
 ```
 
+Once enabled, the following metrics are exported on the metrics endpoint (see `metrics_address`):
+
+| metric | type | description |
+| --- | --- | --- |
+| `stargz_cache_bytes_used{cache_type}` | gauge | bytes held by the cache, per cache type |
+| `stargz_cache_chunk_count{cache_type}` | gauge | number of cached chunks, per cache type |
+| `stargz_cache_chunk_age_seconds{cache_type}` | histogram | time since each chunk was last read |
+| `stargz_cache_index_rebuilds_total` | counter | rebuild scans performed |
+| `stargz_cache_index_dropped_events_total` | counter | updates discarded because the queue was full |
+| `stargz_cache_index_rebuild_in_progress` | gauge | 1 while a load or rebuild scan is running |
+| `stargz_cache_pinned_chunks` | gauge | chunks held by an in-flight fetch |
+| `stargz_blob_fetch_errors_total{errno}` | counter | failed blob reads, by errno |
+
 Two properties are worth knowing about:
 
-- **Recency comes from the index, not from the filesystem.** File atime cannot answer "when was this chunk last read": nodes are commonly mounted `noatime` or `relatime`, and reads served from the in-memory data cache or the fd cache never reach the file at all. The index therefore records the last access *it observed*. After a rebuild scan every chunk starts out looking equally recent.
-- **Accounting never blocks the cache.** Updates go to a bounded queue and are dropped when it is full rather than waited on. Dropped updates, or an unclean shutdown, leave the recorded occupancy below the truth until the next rebuild.
+- **Recency comes from the index, not from the filesystem.** File atime cannot answer "when was this chunk last read": nodes are commonly mounted `noatime` or `relatime`, and reads served from the in-memory data cache or the fd cache never reach the file at all. `stargz_cache_chunk_age_seconds` therefore measures time since the last access *this index observed*. After a rebuild scan every chunk starts out looking equally recent.
+- **Accounting never blocks the cache.** Updates go to a bounded queue and are dropped when it is full rather than waited on. A non-zero `stargz_cache_index_dropped_events_total`, or an unclean shutdown, leaves the reported occupancy below the truth until the next rebuild.
 
-The index lives in `cache-accounting.db` under the snapshotter root. It is rebuilt by scanning the cache tree when it is missing, unusable, or when the set of cache directories it knows about does not match what is on disk - which is also how an existing installation gets an index the first time accounting is enabled. A scan of a large cache takes a while, so it runs in the background and the snapshotter starts normally while it proceeds. Set `rebuild_on_start = true` to force a scan on every start.
+The index lives in `cache-accounting.db` under the snapshotter root. It is rebuilt by scanning the cache tree when it is missing, unusable, or when the set of cache directories it knows about does not match what is on disk - which is also how an existing installation gets an index the first time accounting is enabled. A scan of a large cache takes a while, so it runs in the background: the snapshotter starts normally and reports `stargz_cache_index_rebuild_in_progress` until it finishes. Set `rebuild_on_start = true` to force a scan on every start.
 
 ```toml
 [cache_accounting]

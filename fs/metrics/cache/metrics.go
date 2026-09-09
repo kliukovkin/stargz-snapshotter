@@ -1,0 +1,220 @@
+/*
+   Copyright The containerd Authors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+// Package cachemetrics exposes the blob cache occupancy tracked by the
+// accounting index, plus a count of blob fetch failures broken down by errno.
+package cachemetrics
+
+import (
+	"errors"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/containerd/stargz-snapshotter/cache/accounting"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+const (
+	namespace = "stargz"
+	subsystem = "cache"
+)
+
+// ageBuckets are the upper bounds, in seconds, of the chunk age histogram:
+// a minute, five minutes, a quarter hour, an hour, six hours, a day, three
+// days, a week, a month.
+var ageBuckets = []float64{60, 300, 900, 3600, 21600, 86400, 259200, 604800, 2592000}
+
+var (
+	bytesUsedDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, subsystem, "bytes_used"),
+		"Total size in bytes of the chunks currently held by the on-disk blob cache, as accounted by the index.",
+		[]string{"cache_type"}, nil)
+
+	chunkCountDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, subsystem, "chunk_count"),
+		"Number of chunks currently held by the on-disk blob cache, as accounted by the index.",
+		[]string{"cache_type"}, nil)
+
+	chunkAgeDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, subsystem, "chunk_age_seconds"),
+		"Time since the last observed access to each cached chunk. Recency is taken from the index, not from file atime.",
+		[]string{"cache_type"}, nil)
+
+	rebuildsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, subsystem, "index_rebuilds_total"),
+		"Number of times the accounting index has been rebuilt by scanning the cache tree.",
+		nil, nil)
+
+	droppedDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, subsystem, "index_dropped_events_total"),
+		"Number of cache updates discarded because the accounting queue was full. Non-zero means the reported occupancy understates the truth until the next rebuild.",
+		nil, nil)
+
+	rebuildingDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, subsystem, "index_rebuild_in_progress"),
+		"1 while the accounting index is being loaded or rebuilt, when the reported occupancy is still incomplete.",
+		nil, nil)
+
+	pinnedDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, subsystem, "pinned_chunks"),
+		"Number of cache chunks currently held by an in-flight fetch.",
+		nil, nil)
+)
+
+// blobFetchErrors counts blob fetch failures. The errno label is drawn from a
+// fixed set so that a storm of failures cannot blow up metric cardinality.
+var blobFetchErrors = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "blob_fetch_errors_total",
+		Help:      "Number of failed blob reads, broken down by the errno the failure carried.",
+	},
+	[]string{"errno"},
+)
+
+// errnoNames is the set of errnos reported under their own label. Anything
+// else is reported as "other", and an error carrying no errno as "none".
+var errnoNames = map[syscall.Errno]string{
+	syscall.EACCES:       "EACCES",
+	syscall.EAGAIN:       "EAGAIN",
+	syscall.EBADF:        "EBADF",
+	syscall.ECONNREFUSED: "ECONNREFUSED",
+	syscall.ECONNRESET:   "ECONNRESET",
+	syscall.EDQUOT:       "EDQUOT",
+	syscall.EHOSTUNREACH: "EHOSTUNREACH",
+	syscall.EIO:          "EIO",
+	syscall.EMFILE:       "EMFILE",
+	syscall.ENETUNREACH:  "ENETUNREACH",
+	syscall.ENFILE:       "ENFILE",
+	syscall.ENOENT:       "ENOENT",
+	syscall.ENOSPC:       "ENOSPC",
+	syscall.EPIPE:        "EPIPE",
+	syscall.EROFS:        "EROFS",
+	syscall.ESTALE:       "ESTALE",
+	syscall.ETIMEDOUT:    "ETIMEDOUT",
+}
+
+// ErrnoLabel returns the label used for the given error.
+func ErrnoLabel(err error) string {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return "none"
+	}
+	if name, ok := errnoNames[errno]; ok {
+		return name
+	}
+	return "other"
+}
+
+// IncBlobFetchError records a failed blob read. It is safe to call whether or
+// not the metrics have been registered; an unregistered counter is simply not
+// exported.
+func IncBlobFetchError(err error) {
+	if err == nil {
+		return
+	}
+	blobFetchErrors.WithLabelValues(ErrnoLabel(err)).Inc()
+}
+
+// collector exports the accounting index as Prometheus metrics. The index
+// keeps its aggregates up to date as the cache changes, so a scrape reads
+// them rather than walking the cache tree or the index.
+type collector struct {
+	stats func() accounting.Stats
+	now   func() time.Time
+}
+
+func (c *collector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- bytesUsedDesc
+	ch <- chunkCountDesc
+	ch <- chunkAgeDesc
+	ch <- rebuildsDesc
+	ch <- droppedDesc
+	ch <- rebuildingDesc
+	ch <- pinnedDesc
+}
+
+func (c *collector) Collect(ch chan<- prometheus.Metric) {
+	s := c.stats()
+	now := c.now().Unix()
+	bucketSec := int64(s.AccessBucket / time.Second)
+	if bucketSec <= 0 {
+		bucketSec = 1
+	}
+
+	for _, t := range accounting.CacheTypes() {
+		ts := s.ByType[t]
+		label := t.String()
+		ch <- prometheus.MustNewConstMetric(bytesUsedDesc, prometheus.GaugeValue, float64(ts.Bytes), label)
+		ch <- prometheus.MustNewConstMetric(chunkCountDesc, prometheus.GaugeValue, float64(ts.Count), label)
+		count, sum, buckets := ageHistogram(ts.AgeBuckets, now, bucketSec)
+		ch <- prometheus.MustNewConstHistogram(chunkAgeDesc, count, sum, buckets, label)
+	}
+
+	ch <- prometheus.MustNewConstMetric(rebuildsDesc, prometheus.CounterValue, float64(s.Rebuilds))
+	ch <- prometheus.MustNewConstMetric(droppedDesc, prometheus.CounterValue, float64(s.Dropped))
+	ch <- prometheus.MustNewConstMetric(pinnedDesc, prometheus.GaugeValue, float64(s.Pinned))
+	var rebuilding float64
+	if s.Rebuilding {
+		rebuilding = 1
+	}
+	ch <- prometheus.MustNewConstMetric(rebuildingDesc, prometheus.GaugeValue, rebuilding)
+}
+
+// ageHistogram turns the index's last-access buckets into the cumulative
+// bucket counts a Prometheus histogram expects.
+func ageHistogram(access map[int64]int64, now, bucketSec int64) (uint64, float64, map[float64]uint64) {
+	var (
+		total uint64
+		sum   float64
+		perLE = make(map[float64]uint64, len(ageBuckets))
+	)
+	for _, le := range ageBuckets {
+		perLE[le] = 0
+	}
+	for bucket, n := range access {
+		if n <= 0 {
+			continue
+		}
+		age := float64(now - bucket*bucketSec)
+		if age < 0 {
+			age = 0
+		}
+		total += uint64(n)
+		sum += age * float64(n)
+		for _, le := range ageBuckets {
+			if age <= le {
+				perLE[le] += uint64(n)
+			}
+		}
+	}
+	// MustNewConstHistogram wants cumulative counts, which the loop above
+	// already produces because every bound is tested independently.
+	return total, sum, perLE
+}
+
+var registerOnce sync.Once
+
+// Register exposes the cache accounting metrics. stats supplies the current
+// occupancy snapshot. It is called only when cache accounting is enabled, and
+// only once.
+func Register(stats func() accounting.Stats) {
+	registerOnce.Do(func() {
+		prometheus.MustRegister(&collector{stats: stats, now: time.Now})
+		prometheus.MustRegister(blobFetchErrors)
+	})
+}

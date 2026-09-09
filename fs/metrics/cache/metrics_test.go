@@ -1,0 +1,248 @@
+/*
+   Copyright The containerd Authors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+package cachemetrics
+
+import (
+	"fmt"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/containerd/stargz-snapshotter/cache/accounting"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+)
+
+func TestErrnoLabel(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "a_full_cache_volume_is_reported_as_such",
+			err:  fmt.Errorf("failed to commit cache: %w", syscall.ENOSPC),
+			want: "ENOSPC",
+		},
+		{
+			name: "an_unwrapped_errno",
+			err:  syscall.EIO,
+			want: "EIO",
+		},
+		{
+			name: "an_errno_outside_the_reported_set_stays_low_cardinality",
+			err:  syscall.Errno(0x7fff),
+			want: "other",
+		},
+		{
+			name: "an_error_carrying_no_errno",
+			err:  fmt.Errorf("unexpected status code 503"),
+			want: "none",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ErrnoLabel(tt.err); got != tt.want {
+				t.Errorf("got %q; want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAgeHistogram(t *testing.T) {
+	// Last access is recorded per bucket, so an age that is a whole number
+	// of buckets is reproduced exactly. "now" is placed on a bucket
+	// boundary and the ages below are whole buckets, so that the expected
+	// sum is exact rather than rounded up by up to one bucket.
+	const bucketSec = 60
+	now := int64(16667 * bucketSec)
+
+	tests := []struct {
+		name string
+		// ages of the cached chunks, in seconds before now
+		ages []int64
+		// wantLE is the expected cumulative count at each bound that is
+		// checked; bounds not listed are not checked.
+		wantLE map[float64]uint64
+	}{
+		{
+			name:   "no_chunks",
+			ages:   nil,
+			wantLE: map[float64]uint64{60: 0, 2592000: 0},
+		},
+		{
+			name: "chunks_land_in_every_bound_at_or_above_their_age",
+			ages: []int64{0, 600, 7200},
+			wantLE: map[float64]uint64{
+				60:      1, // the fresh one
+				300:     1,
+				900:     2, // + the ten minute old one
+				3600:    2,
+				21600:   3, // + the two hour old one
+				2592000: 3,
+			},
+		},
+		{
+			name: "a_chunk_older_than_the_last_bound_is_counted_only_in_the_total",
+			ages: []int64{60 * 60 * 24 * 60},
+			wantLE: map[float64]uint64{
+				2592000: 0,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			access := map[int64]int64{}
+			var wantSum float64
+			for _, age := range tt.ages {
+				access[(now-age)/bucketSec]++
+				wantSum += float64(age)
+			}
+			count, sum, buckets := ageHistogram(access, now, bucketSec)
+			if count != uint64(len(tt.ages)) {
+				t.Errorf("got %d chunks in the histogram; want %d", count, len(tt.ages))
+			}
+			if sum != wantSum {
+				t.Errorf("got age sum %v; want %v", sum, wantSum)
+			}
+			for le, want := range tt.wantLE {
+				if got := buckets[le]; got != want {
+					t.Errorf("bucket le=%v: got %d; want %d", le, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCollector(t *testing.T) {
+	stats := accounting.Stats{
+		ByType: map[accounting.CacheType]accounting.TypeStats{
+			accounting.CacheTypeHTTP: {Bytes: 4096, Count: 2, AgeBuckets: map[int64]int64{100: 2}},
+			accounting.CacheTypeFS:   {Bytes: 1024, Count: 1, AgeBuckets: map[int64]int64{100: 1}},
+		},
+		AccessBucket: time.Minute,
+		Rebuilds:     3,
+		Dropped:      7,
+		Pinned:       1,
+		Rebuilding:   true,
+	}
+	// Pin "now" to the top of the last access bucket, so every chunk is
+	// exactly zero seconds old and the histogram is deterministic.
+	now := time.Unix(100*60, 0)
+
+	c := &collector{
+		stats: func() accounting.Stats { return stats },
+		now:   func() time.Time { return now },
+	}
+	reg := prometheus.NewPedanticRegistry()
+	if err := reg.Register(c); err != nil {
+		t.Fatalf("failed to register collector: %v", err)
+	}
+
+	got := gather(t, reg)
+
+	for name, want := range map[string]float64{
+		`stargz_cache_bytes_used{cache_type="httpcache"}`:  4096,
+		`stargz_cache_bytes_used{cache_type="fscache"}`:    1024,
+		`stargz_cache_chunk_count{cache_type="httpcache"}`: 2,
+		`stargz_cache_chunk_count{cache_type="fscache"}`:   1,
+		"stargz_cache_index_rebuilds_total":                3,
+		"stargz_cache_index_dropped_events_total":          7,
+		"stargz_cache_index_rebuild_in_progress":           1,
+		"stargz_cache_pinned_chunks":                       1,
+	} {
+		if v, ok := got[name]; !ok {
+			t.Errorf("%s was not exported", name)
+		} else if v != want {
+			t.Errorf("%s: got %v; want %v", name, v, want)
+		}
+	}
+
+	// Every chunk was last accessed at the instant "now" falls on, so the
+	// whole population must sit in the first age bucket.
+	for _, cacheType := range []string{"httpcache", "fscache"} {
+		h := gatherHistogram(t, reg, "stargz_cache_chunk_age_seconds", cacheType)
+		if h == nil {
+			t.Fatalf("no chunk age histogram for %s", cacheType)
+		}
+		want := uint64(stats.ByType[map[string]accounting.CacheType{
+			"httpcache": accounting.CacheTypeHTTP,
+			"fscache":   accounting.CacheTypeFS,
+		}[cacheType]].Count)
+		if h.GetSampleCount() != want {
+			t.Errorf("%s: histogram counts %d chunks; want %d", cacheType, h.GetSampleCount(), want)
+		}
+		if h.GetSampleSum() != 0 {
+			t.Errorf("%s: histogram sums ages to %v; want 0", cacheType, h.GetSampleSum())
+		}
+		if b := h.GetBucket(); len(b) == 0 || b[0].GetCumulativeCount() != want {
+			t.Errorf("%s: first age bucket holds %v; want all %d chunks", cacheType, b, want)
+		}
+	}
+}
+
+// gather flattens the registry into "name{labels}" -> value for the simple
+// gauge and counter assertions above.
+func gather(t *testing.T, g prometheus.Gatherer) map[string]float64 {
+	t.Helper()
+	families, err := g.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	out := map[string]float64{}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			var v float64
+			switch {
+			case m.GetGauge() != nil:
+				v = m.GetGauge().GetValue()
+			case m.GetCounter() != nil:
+				v = m.GetCounter().GetValue()
+			default:
+				continue
+			}
+			name := f.GetName()
+			if labels := m.GetLabel(); len(labels) > 0 {
+				name = fmt.Sprintf("%s{%s=%q}", name, labels[0].GetName(), labels[0].GetValue())
+			}
+			out[name] = v
+		}
+	}
+	return out
+}
+
+func gatherHistogram(t *testing.T, g prometheus.Gatherer, name, cacheType string) *dto.Histogram {
+	t.Helper()
+	families, err := g.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "cache_type" && l.GetValue() == cacheType {
+					return m.GetHistogram()
+				}
+			}
+		}
+	}
+	return nil
+}

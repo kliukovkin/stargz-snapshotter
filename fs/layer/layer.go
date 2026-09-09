@@ -39,6 +39,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/estargz"
 	"github.com/containerd/stargz-snapshotter/estargz/zstdchunked"
 	"github.com/containerd/stargz-snapshotter/fs/config"
+	cachemetrics "github.com/containerd/stargz-snapshotter/fs/metrics/cache"
 	commonmetrics "github.com/containerd/stargz-snapshotter/fs/metrics/common"
 	"github.com/containerd/stargz-snapshotter/fs/reader"
 	"github.com/containerd/stargz-snapshotter/fs/remote"
@@ -219,6 +220,9 @@ func newAccountant(root string, cfg config.Config) cache.Accountant {
 	if err != nil {
 		log.L.WithError(err).Error("failed to enable cache accounting; cache occupancy will not be reported")
 		return nil
+	}
+	if !cfg.NoPrometheus {
+		cachemetrics.Register(index.Stats)
 	}
 	return index
 }
