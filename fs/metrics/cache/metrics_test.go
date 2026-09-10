@@ -17,7 +17,9 @@
 package cachemetrics
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -245,4 +247,30 @@ func gatherHistogram(t *testing.T, g prometheus.Gatherer, name, cacheType string
 		}
 	}
 	return nil
+}
+
+func TestSkipReason(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nothing was skipped", nil, "none"},
+		{"out of space", syscall.ENOSPC, "enospc"},
+		{
+			name: "out of space, wrapped the way the cache reports it",
+			err:  fmt.Errorf("failed to commit chunk: %w", &os.PathError{Op: "rename", Path: "/x", Err: syscall.ENOSPC}),
+			want: "enospc",
+		},
+		{"over quota", syscall.EDQUOT, "edquot"},
+		{"some other errno", syscall.EIO, "other"},
+		{"not an errno at all", errors.New("broken"), "other"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SkipReason(tt.err); got != tt.want {
+				t.Errorf("SkipReason(%v) = %q; want %q", tt.err, got, tt.want)
+			}
+		})
+	}
 }

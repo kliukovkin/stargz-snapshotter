@@ -379,6 +379,35 @@ flight is never removed. A crash between the unlink and the index update leaves
 an index entry with no file, which the next read of that chunk corrects by
 missing, and a rebuild scan corrects completely.
 
+### When the cache volume fills up
+
+A cache write that fails never fails the read it was part of. The fetched bytes
+are served to the caller and the chunk is simply not kept, which is counted as
+
+```
+stargz_fs_cache_writes_skipped_total{reason="enospc"}
+```
+
+This is per write, not a mode the snapshotter falls into: the very next chunk
+is offered to the cache again and is kept as soon as there is room for it. With
+a budget configured, an out-of-space cache write also asks for an immediate
+eviction cycle and, where the write can be repeated from the start - opening
+the staging file, and committing it - retries once. A write that runs out of
+space halfway through a chunk cannot be repeated, because its bytes came from a
+response body that has already been read; it asks for space so that the next
+chunk has somewhere to go, and that chunk is served uncached.
+
+Two counters are exported whether or not cache accounting is enabled, because
+they are what distinguishes a degraded node from a healthy one:
+
+| metric | type | description |
+| --- | --- | --- |
+| `stargz_fs_blob_fetch_errors_total{errno}` | counter | failed blob reads, by errno |
+| `stargz_fs_cache_writes_skipped_total{reason}` | counter | chunks served to the reader without being cached |
+
+A node with a non-zero `stargz_fs_cache_writes_skipped_total` is serving reads
+correctly and slowly. That is worth alerting on, and it is not an error.
+
 ## Make your remote snapshotter
 
 It isn't difficult for you to implement your remote snapshotter using [our general snapshotter package](/snapshot) without considering the protocol between that and containerd.

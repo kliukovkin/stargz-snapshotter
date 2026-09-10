@@ -381,6 +381,16 @@ func (b *blob) fetchRegions(allData map[region]io.Writer, fetched map[region]boo
 	return nil
 }
 
+// fetchRangeSharedRetries bounds how many times a caller that joined someone
+// else's fetch re-runs it because the result was not in the cache to copy.
+//
+// This used to recurse without a bound, which was survivable while a cache
+// write that failed also failed the fetch: the shared result was then either
+// in the cache or an error. Now that a chunk which cannot be cached is served
+// to its own caller and not kept, a joined caller can find nothing to copy for
+// a reason that will not go away by asking again.
+const fetchRangeSharedRetries = 2
+
 // fetchRange fetches all specified chunks from local cache and remote blob.
 func (b *blob) fetchRange(allData map[region]io.Writer, opts *options) error {
 	if len(allData) == 0 {
@@ -388,20 +398,32 @@ func (b *blob) fetchRange(allData map[region]io.Writer, opts *options) error {
 	}
 
 	key := makeSyncKey(allData)
-	fetched := make(map[region]bool)
-	_, err, shared := b.fetchedRegionGroup.Do(key, func() (any, error) {
-		return nil, b.fetchRegions(allData, fetched, opts)
-	})
-
-	// When unblocked try to read from cache in case if there were no errors
-	// If we fail reading from cache, fetch from remote registry again
-	if err == nil && shared {
-		if err := b.handleSharedFetch(allData, fetched, opts); err != nil {
-			return b.fetchRange(allData, opts) // retry on error
+	for attempt := 0; attempt < fetchRangeSharedRetries; attempt++ {
+		fetched := make(map[region]bool)
+		_, err, shared := b.fetchedRegionGroup.Do(key, func() (any, error) {
+			return nil, b.fetchRegions(allData, fetched, opts)
+		})
+		if err != nil {
+			return err
+		}
+		if !shared {
+			return nil // this call did the fetching, into allData
+		}
+		// When unblocked try to read from cache in case if there were no errors
+		// If we fail reading from cache, fetch from remote registry again
+		if err := b.handleSharedFetch(allData, fetched, opts); err == nil {
+			return nil
 		}
 	}
 
-	return err
+	// Last resort: fetch this range without joining anyone. Under
+	// sustained cache pressure the chunk a joined caller is waiting for
+	// may keep turning out not to have been cacheable, and no number of
+	// retries would help - but fetching it here always does, at the price
+	// of a duplicate range request. A read is never failed because the
+	// cache could not keep something.
+	fetched := make(map[region]bool)
+	return b.fetchRegions(allData, fetched, opts)
 }
 
 // handleSharedFetch handles the case when multiple goroutines share the same fetch result
@@ -530,27 +552,80 @@ func positive(n int64) int64 {
 	return n
 }
 
-// cacheChunkData handles caching of chunk data
+// tolerantWriter passes writes through to w and remembers the first failure
+// instead of reporting it, always claiming the whole write.
+//
+// It is what severs the link between a failing cache write and a failing read.
+// The fetched bytes go to the cache and to the caller's buffer in one pass
+// over the response body, and io.MultiWriter stops at the first writer that
+// returns an error - so with the cache writer reporting its errors, a cache
+// that has run out of room stops those same bytes from ever reaching the
+// reader. Wrapped like this, it cannot.
+type tolerantWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (t *tolerantWriter) Write(p []byte) (int, error) {
+	if t.err != nil {
+		return len(p), nil // already given up on this destination
+	}
+	if _, err := t.w.Write(p); err != nil {
+		t.err = err
+	}
+	return len(p), nil
+}
+
+// cacheChunkData writes one fetched chunk to the cache and, when this chunk is
+// one the caller asked for, to the caller's buffer.
+//
+// Failing to cache is never allowed to fail the read. A chunk that cannot be
+// cached is served to the caller and simply not kept: the next reader of that
+// chunk fetches it again, which costs latency, and nothing else. That is
+// per-write, not a mode the cache falls into - the very next chunk is offered
+// to the cache again, and is kept as soon as there is room for it.
+//
+// The one failure that is still a read failure is the fetch itself: if the
+// bytes do not arrive from the registry, there is nothing to serve.
 func (b *blob) cacheChunkData(chunk region, r io.Reader, fr fetcher, allData map[region]io.Writer, fetched map[region]bool, opts *options) error {
 	id := fr.genID(chunk)
+
+	// Chunks that no caller asked for are fetched incidentally, because
+	// they share a range request with one that was; they have somewhere to
+	// go only in the cache.
+	var dest io.Writer
+	if _, ok := fetched[chunk]; ok {
+		dest = allData[chunk]
+	}
+
 	cw, err := b.cache.Add(id, opts.cacheOpts...)
 	if err != nil {
-		return fmt.Errorf("failed to create cache writer: %w", err)
+		// There is no cache writer at all, so the chunk cannot be
+		// kept. The bytes still have to come off the wire.
+		return b.serveUncached(chunk, r, dest, fetched, err)
 	}
 	defer cw.Close()
 
-	w := io.Writer(cw)
-	if _, ok := fetched[chunk]; ok {
-		w = io.MultiWriter(w, allData[chunk])
+	cached := &tolerantWriter{w: cw}
+	var w io.Writer = cached
+	if dest != nil {
+		w = io.MultiWriter(cached, dest)
 	}
-
 	if _, err := io.CopyN(w, r, chunk.size()); err != nil {
+		// The response body came up short: this is a fetch failure,
+		// and the caller has nothing to read.
 		cw.Abort()
 		return fmt.Errorf("failed to write chunk data: %w", err)
 	}
-
+	if cached.err != nil {
+		cw.Abort()
+		return b.skippedCaching(chunk, fetched, cached.err)
+	}
 	if err := cw.Commit(); err != nil {
-		return fmt.Errorf("failed to commit chunk: %w", err)
+		// Commit is what renames the staging file into place, so a
+		// failure here leaves it behind unless it is aborted.
+		cw.Abort()
+		return b.skippedCaching(chunk, fetched, err)
 	}
 
 	b.fetchedRegionSetMu.Lock()
@@ -558,5 +633,30 @@ func (b *blob) cacheChunkData(chunk region, r io.Reader, fr fetcher, allData map
 	b.fetchedRegionSetMu.Unlock()
 	fetched[chunk] = true
 
+	return nil
+}
+
+// serveUncached delivers a chunk the cache would not take at all. The bytes
+// have to be read off the response body either way - the body carries the
+// chunks of a range request one after another, so skipping one would desynchronise
+// every chunk after it.
+func (b *blob) serveUncached(chunk region, r io.Reader, dest io.Writer, fetched map[region]bool, cause error) error {
+	w := dest
+	if w == nil {
+		w = io.Discard
+	}
+	if _, err := io.CopyN(w, r, chunk.size()); err != nil {
+		return fmt.Errorf("failed to read chunk data: %w", err)
+	}
+	return b.skippedCaching(chunk, fetched, cause)
+}
+
+// skippedCaching records that a chunk was fetched and handed to the reader but
+// not cached. The read succeeds; the chunk is simply not there for the next
+// reader, and is deliberately not counted as fetched, because the layer really
+// does still have to fetch it again.
+func (b *blob) skippedCaching(chunk region, fetched map[region]bool, cause error) error {
+	cachemetrics.IncCacheWriteSkipped(cause)
+	fetched[chunk] = true
 	return nil
 }

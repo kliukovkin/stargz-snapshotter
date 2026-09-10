@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 
 	"github.com/containerd/stargz-snapshotter/util/cacheutil"
 	"github.com/containerd/stargz-snapshotter/util/namedmutex"
@@ -88,6 +89,40 @@ type Accountant interface {
 	// Pin reports that a fetch of the chunk that will be cached at path is
 	// in flight, and returns the function that reports it finished.
 	Pin(path string) (unpin func())
+
+	// Reclaim asks for cached bytes to be given up now, because a cache
+	// write has just failed for want of space, and reports how many were
+	// freed. It is the one method here that may block - briefly, and only
+	// on the error path of a cache write.
+	Reclaim() (freed int64)
+}
+
+// IsNoSpace reports whether err is the filesystem saying it has nowhere to put
+// the data: out of blocks, or out of quota. It is the one class of cache write
+// failure worth asking for space over and retrying.
+func IsNoSpace(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+}
+
+// retryOnNoSpace runs op, and if it failed for want of space, asks the
+// accountant to free some and runs it exactly once more.
+//
+// Only operations that can be repeated from the beginning go through here:
+// creating the staging file, and committing it. Writing a chunk cannot - its
+// bytes come from a response body that has already been consumed - so a write
+// that runs out of space mid-chunk asks for space, so that the next chunk has
+// somewhere to go, and reports the failure. What the caller does with that is
+// the caller's business, and in the read path the answer is to serve the bytes
+// it fetched and not cache them.
+func retryOnNoSpace(reclaim func() int64, op func() error) error {
+	err := op()
+	if err == nil || !IsNoSpace(err) {
+		return err
+	}
+	if reclaim() <= 0 {
+		return err // nothing was freed, so there is nothing to retry into
+	}
+	return op()
 }
 
 // TODO: contents validation.
@@ -318,14 +353,18 @@ func (dc *directoryCache) Add(key string, opts ...Option) (Writer, error) {
 		opt = o(opt)
 	}
 
-	wip, err := dc.wipFile(key)
-	if err != nil {
+	var wip *os.File
+	if err := retryOnNoSpace(dc.reclaim, func() error {
+		f, err := dc.wipFile(key)
+		wip = f
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	// The chunk is in flight until this writer is committed or aborted.
 	unpin := dc.pin(key)
 	w := &writer{
-		WriteCloser: wip,
+		WriteCloser: &wipWriter{File: wip, dc: dc},
 		commitFunc: func() error {
 			defer unpin()
 			if dc.isClosed() {
@@ -333,7 +372,9 @@ func (dc *directoryCache) Add(key string, opts ...Option) (Writer, error) {
 			}
 			// Commit the cache contents
 			c := dc.cachePath(key)
-			if err := os.MkdirAll(filepath.Dir(c), os.ModePerm); err != nil {
+			if err := retryOnNoSpace(dc.reclaim, func() error {
+				return os.MkdirAll(filepath.Dir(c), os.ModePerm)
+			}); err != nil {
 				var errs []error
 				if err := os.Remove(wip.Name()); err != nil {
 					errs = append(errs, err)
@@ -357,7 +398,9 @@ func (dc *directoryCache) Add(key string, opts ...Option) (Writer, error) {
 					size = fi.Size()
 				}
 			}
-			if err := os.Rename(wip.Name(), c); err != nil {
+			if err := retryOnNoSpace(dc.reclaim, func() error {
+				return os.Rename(wip.Name(), c)
+			}); err != nil {
 				return err
 			}
 			if dc.accountant != nil {
@@ -450,6 +493,33 @@ func (dc *directoryCache) accessed(key string) {
 	if dc.accountant != nil {
 		dc.accountant.Accessed(dc.cachePath(key))
 	}
+}
+
+// reclaim asks the accountant for cache space. With no accountant, or with no
+// budget configured, nothing can be given up and the caller falls straight
+// through to serving the chunk uncached.
+func (dc *directoryCache) reclaim() int64 {
+	if dc.accountant == nil {
+		return 0
+	}
+	return dc.accountant.Reclaim()
+}
+
+// wipWriter is the staging file, plus the one thing worth doing when the
+// filesystem runs out of room in the middle of a chunk: ask for space, so that
+// the next chunk has somewhere to go. This write itself cannot be retried, so
+// the error is returned unchanged.
+type wipWriter struct {
+	*os.File
+	dc *directoryCache
+}
+
+func (w *wipWriter) Write(p []byte) (int, error) {
+	n, err := w.File.Write(p)
+	if err != nil && IsNoSpace(err) {
+		w.dc.reclaim()
+	}
+	return n, err
 }
 
 func (dc *directoryCache) pin(key string) (unpin func()) {

@@ -92,6 +92,39 @@ var blobFetchErrors = prometheus.NewCounterVec(
 	[]string{"errno"},
 )
 
+// cacheWritesSkipped counts chunks that were fetched and served to the reader
+// but not cached, so that a node degrading into an uncached read path is
+// visible rather than silent.
+var cacheWritesSkipped = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: fsSubsystem,
+		Name:      "cache_writes_skipped_total",
+		Help:      "Number of fetched chunks served to the reader without being cached, by the reason caching was skipped.",
+	},
+	[]string{"reason"},
+)
+
+// SkipReason classifies why a chunk could not be cached. The label set is
+// fixed so that a storm of failures cannot blow up metric cardinality.
+func SkipReason(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, syscall.ENOSPC):
+		return "enospc"
+	case errors.Is(err, syscall.EDQUOT):
+		return "edquot"
+	}
+	return "other"
+}
+
+// IncCacheWriteSkipped records that a fetched chunk was served without being
+// cached. It is safe to call whether or not the metrics have been registered.
+func IncCacheWriteSkipped(err error) {
+	cacheWritesSkipped.WithLabelValues(SkipReason(err)).Inc()
+}
+
 // errnoNames is the set of errnos reported under their own label. Anything
 // else is reported as "other", and an error carrying no errno as "none".
 var errnoNames = map[syscall.Errno]string{
@@ -213,7 +246,10 @@ func ageHistogram(access map[int64]int64, now, bucketSec int64) (uint64, float64
 	return total, sum, perLE
 }
 
-var registerOnce sync.Once
+var (
+	registerOnce     sync.Once
+	registerReadOnce sync.Once
+)
 
 // Register exposes the cache accounting metrics. stats supplies the current
 // occupancy snapshot. It is called only when cache accounting is enabled, and
@@ -221,6 +257,20 @@ var registerOnce sync.Once
 func Register(stats func() accounting.Stats) {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(&collector{stats: stats, now: time.Now})
+	})
+}
+
+// RegisterReadPath exposes the two counters that describe how the read path is
+// faring, and is registered whether or not cache accounting is enabled.
+//
+// They belong here rather than behind the accounting switch because they are
+// what makes a degraded node distinguishable from a healthy one: an out-of-
+// space condition on the cache volume is otherwise indistinguishable from a
+// registry problem to anything watching the snapshotter, and a node that has
+// quietly stopped caching looks exactly like a node with a cold cache.
+func RegisterReadPath() {
+	registerReadOnce.Do(func() {
 		prometheus.MustRegister(blobFetchErrors)
+		prometheus.MustRegister(cacheWritesSkipped)
 	})
 }

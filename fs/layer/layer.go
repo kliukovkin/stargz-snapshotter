@@ -184,6 +184,13 @@ func NewResolver(root string, backgroundTaskManager *task.BackgroundTaskManager,
 		return nil, err
 	}
 
+	if !cfg.NoPrometheus {
+		// Registered unconditionally: these two counters say whether
+		// reads are failing and whether the cache has stopped taking
+		// writes, which matter most on the nodes that never turned
+		// accounting on.
+		cachemetrics.RegisterReadPath()
+	}
 	accountant := newAccountant(root, cfg)
 
 	return &Resolver{

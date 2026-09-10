@@ -31,6 +31,10 @@ type recorder struct {
 	removedAll []string
 	pins       int
 	maxPins    int
+	reclaims   int
+	// freed is what Reclaim reports back, so that a test can say whether
+	// there is any point retrying a write that ran out of space.
+	freed int64
 }
 
 func newRecorder() *recorder {
@@ -69,6 +73,13 @@ func (r *recorder) Pin(path string) func() {
 	}
 }
 
+func (r *recorder) Reclaim() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reclaims++
+	return r.freed
+}
+
 func (r *recorder) snapshot() recorder {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -82,6 +93,8 @@ func (r *recorder) snapshot() recorder {
 		removedAll: append([]string(nil), r.removedAll...),
 		pins:       r.pins,
 		maxPins:    r.maxPins,
+		reclaims:   r.reclaims,
+		freed:      r.freed,
 	}
 }
 

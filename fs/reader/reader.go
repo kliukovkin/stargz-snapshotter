@@ -38,6 +38,7 @@ import (
 
 	"github.com/containerd/stargz-snapshotter/cache"
 	"github.com/containerd/stargz-snapshotter/estargz"
+	cachemetrics "github.com/containerd/stargz-snapshotter/fs/metrics/cache"
 	commonmetrics "github.com/containerd/stargz-snapshotter/fs/metrics/common"
 	"github.com/containerd/stargz-snapshotter/metadata"
 	digest "github.com/opencontainers/go-digest"
@@ -800,15 +801,44 @@ func (gr *reader) verifyOneChunk(entryID uint32, ip []byte, chunkDigestStr strin
 	return nil
 }
 
+// cacheData keeps a chunk that has just been read. It cannot fail: the caller
+// already has the bytes, and whether they are also kept is not the reader's
+// problem. A chunk that could not be kept is counted, so that a node which has
+// quietly stopped caching is distinguishable from one with a cold cache.
+//
+// Unlike the chunk path in fs/remote the bytes are still in hand here, so a
+// write that failed for want of space is retried in full - by then the cache
+// has asked for an emergency reclaim, and there may now be room.
 func (gr *reader) cacheData(ip []byte, cacheID string) {
-	if w, err := gr.cache.Add(cacheID); err == nil {
-		if cn, err := w.Write(ip); err != nil || cn != len(ip) {
-			w.Abort()
-		} else {
-			w.Commit()
-		}
-		w.Close()
+	err := gr.cacheDataOnce(ip, cacheID)
+	if err != nil && cache.IsNoSpace(err) {
+		err = gr.cacheDataOnce(ip, cacheID)
 	}
+	if err != nil {
+		cachemetrics.IncCacheWriteSkipped(err)
+	}
+}
+
+func (gr *reader) cacheDataOnce(ip []byte, cacheID string) error {
+	w, err := gr.cache.Add(cacheID)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	cn, err := w.Write(ip)
+	if err != nil {
+		w.Abort()
+		return err
+	}
+	if cn != len(ip) {
+		w.Abort()
+		return fmt.Errorf("cached %d of %d bytes", cn, len(ip))
+	}
+	if err := w.Commit(); err != nil {
+		w.Abort()
+		return err
+	}
+	return nil
 }
 
 func (gr *reader) verifyAndCache(entryID uint32, ip []byte, chunkDigestStr string, cacheID string) error {
