@@ -78,6 +78,29 @@ var (
 		prometheus.BuildFQName(namespace, subsystem, "pinned_chunks"),
 		"Number of cache chunks currently held by an in-flight fetch.",
 		nil, nil)
+
+	// The eviction metrics carry the fs subsystem, like the read-path
+	// counters above: they describe what the snapshotter is doing to the
+	// cache rather than what the cache holds.
+	evictionsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, fsSubsystem, "cache_evictions_total"),
+		"Number of chunks removed from the on-disk blob cache to stay inside its byte budget.",
+		[]string{"policy", "cache_type"}, nil)
+
+	evictedBytesDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, fsSubsystem, "cache_evicted_bytes_total"),
+		"Total size in bytes of the chunks removed from the on-disk blob cache to stay inside its byte budget.",
+		[]string{"policy", "cache_type"}, nil)
+
+	budgetDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, fsSubsystem, "cache_budget_bytes"),
+		"Configured byte budget across both on-disk cache trees. Zero means the cache is unbounded and nothing is ever evicted.",
+		nil, nil)
+
+	occupancyDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, fsSubsystem, "cache_occupancy_ratio"),
+		"Accounted cache occupancy as a fraction of the byte budget. Not reported when the cache is unbounded.",
+		nil, nil)
 )
 
 // blobFetchErrors counts blob fetch failures. The errno label is drawn from a
@@ -185,6 +208,10 @@ func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- droppedDesc
 	ch <- rebuildingDesc
 	ch <- pinnedDesc
+	ch <- evictionsDesc
+	ch <- evictedBytesDesc
+	ch <- budgetDesc
+	ch <- occupancyDesc
 }
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
@@ -195,13 +222,28 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		bucketSec = 1
 	}
 
+	var used int64
 	for _, t := range accounting.CacheTypes() {
 		ts := s.ByType[t]
 		label := t.String()
+		used += ts.Bytes
 		ch <- prometheus.MustNewConstMetric(bytesUsedDesc, prometheus.GaugeValue, float64(ts.Bytes), label)
 		ch <- prometheus.MustNewConstMetric(chunkCountDesc, prometheus.GaugeValue, float64(ts.Count), label)
 		count, sum, buckets := ageHistogram(ts.AgeBuckets, now, bucketSec)
 		ch <- prometheus.MustNewConstHistogram(chunkAgeDesc, count, sum, buckets, label)
+
+		ev := s.Evicted[t]
+		ch <- prometheus.MustNewConstMetric(evictionsDesc, prometheus.CounterValue, float64(ev.Chunks), s.Policy, label)
+		ch <- prometheus.MustNewConstMetric(evictedBytesDesc, prometheus.CounterValue, float64(ev.Bytes), s.Policy, label)
+	}
+
+	ch <- prometheus.MustNewConstMetric(budgetDesc, prometheus.GaugeValue, float64(s.Budget))
+	if s.Budget > 0 {
+		// An unbounded cache has no ratio to report, and reporting one
+		// anyway - zero, or a division by zero - would make an alert on
+		// it silently wrong on every node that never set a budget.
+		ch <- prometheus.MustNewConstMetric(occupancyDesc, prometheus.GaugeValue,
+			float64(used)/float64(s.Budget))
 	}
 
 	ch <- prometheus.MustNewConstMetric(rebuildsDesc, prometheus.CounterValue, float64(s.Rebuilds))

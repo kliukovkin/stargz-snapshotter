@@ -345,6 +345,21 @@ policy = "lru"            # which chunks are given up first
 One budget covers both trees, because they share one partition and it is the
 partition running out that takes a node down.
 
+With accounting enabled, eviction adds:
+
+| metric | type | description |
+| --- | --- | --- |
+| `stargz_fs_cache_evictions_total{policy,cache_type}` | counter | chunks removed to stay inside the budget |
+| `stargz_fs_cache_evicted_bytes_total{policy,cache_type}` | counter | bytes removed to stay inside the budget |
+| `stargz_fs_cache_budget_bytes` | gauge | the configured budget; 0 means unbounded |
+| `stargz_fs_cache_occupancy_ratio` | gauge | occupancy as a fraction of the budget; not exported when unbounded |
+
+Alert-rule shapes worth having: `stargz_fs_cache_occupancy_ratio` above 0.9 for
+a sustained period (the budget is too small for what the node is running),
+`rate(stargz_fs_cache_writes_skipped_total[5m]) > 0` (the volume is full and
+reads are being served uncached), and `rate(stargz_fs_blob_fetch_errors_total[5m]) > 0`
+(reads are actually failing).
+
 `policy` decides which chunks are given up first:
 
 | policy | what it evicts first |

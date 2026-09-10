@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -142,6 +143,12 @@ func TestCollector(t *testing.T) {
 		Dropped:      7,
 		Pinned:       1,
 		Rebuilding:   true,
+		Budget:       10240,
+		Policy:       "2q",
+		Evicted: map[accounting.CacheType]accounting.EvictStats{
+			accounting.CacheTypeHTTP: {Chunks: 5, Bytes: 500},
+			accounting.CacheTypeFS:   {Chunks: 2, Bytes: 200},
+		},
 	}
 	// Pin "now" to the top of the last access bucket, so every chunk is
 	// exactly zero seconds old and the histogram is deterministic.
@@ -167,6 +174,14 @@ func TestCollector(t *testing.T) {
 		"stargz_cache_index_dropped_events_total":          7,
 		"stargz_cache_index_rebuild_in_progress":           1,
 		"stargz_cache_pinned_chunks":                       1,
+
+		`stargz_fs_cache_evictions_total{cache_type="httpcache",policy="2q"}`:     5,
+		`stargz_fs_cache_evictions_total{cache_type="fscache",policy="2q"}`:       2,
+		`stargz_fs_cache_evicted_bytes_total{cache_type="httpcache",policy="2q"}`: 500,
+		`stargz_fs_cache_evicted_bytes_total{cache_type="fscache",policy="2q"}`:   200,
+		"stargz_fs_cache_budget_bytes":                                            10240,
+		// 4096 + 1024 bytes held against a 10240 byte budget.
+		"stargz_fs_cache_occupancy_ratio": 0.5,
 	} {
 		if v, ok := got[name]; !ok {
 			t.Errorf("%s was not exported", name)
@@ -220,7 +235,11 @@ func gather(t *testing.T, g prometheus.Gatherer) map[string]float64 {
 			}
 			name := f.GetName()
 			if labels := m.GetLabel(); len(labels) > 0 {
-				name = fmt.Sprintf("%s{%s=%q}", name, labels[0].GetName(), labels[0].GetValue())
+				pairs := make([]string, 0, len(labels))
+				for _, l := range labels {
+					pairs = append(pairs, fmt.Sprintf("%s=%q", l.GetName(), l.GetValue()))
+				}
+				name = fmt.Sprintf("%s{%s}", name, strings.Join(pairs, ","))
 			}
 			out[name] = v
 		}
@@ -272,5 +291,71 @@ func TestSkipReason(t *testing.T) {
 				t.Errorf("SkipReason(%v) = %q; want %q", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestCollectorWithoutABudget covers the default configuration: an unbounded
+// cache has no occupancy ratio, and reporting one anyway would make any alert
+// written against it silently wrong on every node that never set a budget.
+func TestCollectorWithoutABudget(t *testing.T) {
+	stats := accounting.Stats{
+		ByType: map[accounting.CacheType]accounting.TypeStats{
+			accounting.CacheTypeHTTP: {Bytes: 4096, Count: 2},
+		},
+		AccessBucket: time.Minute,
+		Policy:       "lru",
+		Evicted:      map[accounting.CacheType]accounting.EvictStats{},
+	}
+	c := &collector{
+		stats: func() accounting.Stats { return stats },
+		now:   time.Now,
+	}
+	reg := prometheus.NewPedanticRegistry()
+	if err := reg.Register(c); err != nil {
+		t.Fatalf("failed to register collector: %v", err)
+	}
+	got := gather(t, reg)
+
+	if v, ok := got["stargz_fs_cache_budget_bytes"]; !ok || v != 0 {
+		t.Errorf("stargz_fs_cache_budget_bytes: got %v, present=%v; want 0", v, ok)
+	}
+	if _, ok := got["stargz_fs_cache_occupancy_ratio"]; ok {
+		t.Error("stargz_fs_cache_occupancy_ratio was exported for an unbounded cache")
+	}
+	for _, name := range []string{
+		`stargz_fs_cache_evictions_total{cache_type="httpcache",policy="lru"}`,
+		`stargz_fs_cache_evicted_bytes_total{cache_type="httpcache",policy="lru"}`,
+	} {
+		if v, ok := got[name]; !ok {
+			t.Errorf("%s was not exported", name)
+		} else if v != 0 {
+			t.Errorf("%s: got %v; want 0", name, v)
+		}
+	}
+}
+
+// TestRegisterReadPathExportsTheReadPathCounters pins the names of the two
+// counters that are exported whether or not accounting is enabled, since an
+// alert rule is written against the name rather than against the variable.
+func TestRegisterReadPathExportsTheReadPathCounters(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	for _, c := range []prometheus.Collector{blobFetchErrors, cacheWritesSkipped} {
+		if err := reg.Register(c); err != nil {
+			t.Fatalf("failed to register: %v", err)
+		}
+	}
+	IncCacheWriteSkipped(syscall.ENOSPC)
+	IncBlobFetchError(syscall.EIO)
+
+	got := gather(t, reg)
+	for _, name := range []string{
+		`stargz_fs_cache_writes_skipped_total{reason="enospc"}`,
+		`stargz_fs_blob_fetch_errors_total{errno="EIO"}`,
+	} {
+		if v, ok := got[name]; !ok {
+			t.Errorf("%s was not exported", name)
+		} else if v < 1 {
+			t.Errorf("%s: got %v; want at least 1", name, v)
+		}
 	}
 }
