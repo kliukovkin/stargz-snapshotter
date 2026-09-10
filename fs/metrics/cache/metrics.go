@@ -31,6 +31,11 @@ import (
 const (
 	namespace = "stargz"
 	subsystem = "cache"
+
+	// fsSubsystem is the subsystem the filesystem metrics use. The blob
+	// fetch error counter below belongs with those rather than with cache
+	// occupancy: it counts failed reads, not what the cache holds.
+	fsSubsystem = "fs"
 )
 
 // ageBuckets are the upper bounds, in seconds, of the chunk age histogram:
@@ -80,6 +85,7 @@ var (
 var blobFetchErrors = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Namespace: namespace,
+		Subsystem: fsSubsystem,
 		Name:      "blob_fetch_errors_total",
 		Help:      "Number of failed blob reads, broken down by the errno the failure carried.",
 	},

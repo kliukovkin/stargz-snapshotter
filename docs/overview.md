@@ -306,7 +306,7 @@ Once enabled, the following metrics are exported on the metrics endpoint (see `m
 | `stargz_cache_index_dropped_events_total` | counter | updates discarded because the queue was full |
 | `stargz_cache_index_rebuild_in_progress` | gauge | 1 while a load or rebuild scan is running |
 | `stargz_cache_pinned_chunks` | gauge | chunks held by an in-flight fetch |
-| `stargz_blob_fetch_errors_total{errno}` | counter | failed blob reads, by errno |
+| `stargz_fs_blob_fetch_errors_total{errno}` | counter | failed blob reads, by errno |
 
 Two properties are worth knowing about:
 
