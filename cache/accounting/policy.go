@@ -18,7 +18,9 @@ package accounting
 
 import (
 	"math"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/containerd/log"
 )
@@ -121,10 +123,17 @@ func policyByName(name string, cfg BudgetConfig) Policy {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "lru":
 		return lruPolicy{}
+	case "2q":
+		return twoQueuePolicy{window: cfg.PromotionWindow}
+	case "proportional":
+		return proportionalPolicy{}
 	}
 	log.L.Warnf("cache accounting: unknown eviction policy %q; using %q", name, DefaultPolicyName)
 	return lruPolicy{}
 }
+
+// PolicyNames lists the configurable policies, for documentation and tests.
+func PolicyNames() []string { return []string{"lru", "2q", "proportional"} }
 
 // takeInOrder is the Select shared by the policies that express everything
 // they have to say through Order: walk the candidates from the front, taking
@@ -158,3 +167,158 @@ type lruCycle struct{}
 func (lruCycle) Order(e Entry) int64 { return e.At }
 
 func (lruCycle) Select(cand []Entry, need int64) []Entry { return takeInOrder(cand, need) }
+
+// protectedBias puts every protected chunk behind every probationary one in
+// the single ordering the engine sorts by. Last-access times are unix seconds,
+// so a bias of 2^40 (about 35 000 years) cannot be reached by any real
+// timestamp, and adding it cannot come near overflowing an int64.
+const protectedBias = int64(1) << 40
+
+// twoQueuePolicy is scan-resistant: a chunk starts in probation when it is
+// cached and is promoted to protected only if it is read again within a
+// window of being cached. Probation is evicted, least recently used first,
+// before anything protected is touched.
+//
+// That is what a sequential sweep runs into. Its chunks are written once and
+// read once, at the moment they are written, so they never leave probation and
+// the sweep evicts its own tail instead of the working sets around it. A
+// co-resident server's chunks are read again and again, so they are protected
+// and survive the sweep.
+//
+// The window is bounded below by the index's last-access bucket: a read in the
+// same bucket as the add is dropped by the repeat-access filter and never
+// reaches the index at all, so a window shorter than that bucket promotes
+// nothing.
+type twoQueuePolicy struct {
+	window time.Duration
+}
+
+func (twoQueuePolicy) Name() string { return "2q" }
+
+func (p twoQueuePolicy) Start(t Totals) Cycle {
+	w := int64(p.window / time.Second)
+	if w <= 0 {
+		w = int64(defaultPromotionWindow / time.Second)
+	}
+	return twoQueueCycle{window: w}
+}
+
+type twoQueueCycle struct {
+	window int64 // seconds
+}
+
+// protected reports whether a chunk has earned its place: it was read again,
+// and soon enough after being cached to be evidence of a working set rather
+// than of a second pass over a large image.
+func (c twoQueueCycle) protected(e Entry) bool {
+	return e.FirstHitAt != 0 && e.FirstHitAt-e.AddedAt <= c.window
+}
+
+func (c twoQueueCycle) Order(e Entry) int64 {
+	if c.protected(e) {
+		return e.At + protectedBias
+	}
+	return e.At
+}
+
+func (c twoQueueCycle) Select(cand []Entry, need int64) []Entry { return takeInOrder(cand, need) }
+
+// proportionalPolicy gives every layer a share of the budget and takes the
+// excess back, least recently used first, from the layers that are over
+// theirs. A layer at or below its share is never touched, so one tenant
+// sweeping a large image cannot displace more than its own share of the cache.
+//
+// The shares are max-min fair: the target is divided equally, layers that want
+// less than an equal share get what they want, and what they leave over is
+// redivided among the rest. A layer here is one cache directory, which is one
+// layer of one image.
+type proportionalPolicy struct{}
+
+func (proportionalPolicy) Name() string { return "proportional" }
+
+func (proportionalPolicy) Start(t Totals) Cycle {
+	return &proportionalCycle{excess: fairShareExcess(t)}
+}
+
+type proportionalCycle struct {
+	// excess is how many bytes each over-quota layer has to give up.
+	// Layers that are within their share are absent.
+	excess map[string]int64
+}
+
+// fairShareExcess computes each layer's max-min fair share of Target and
+// returns, for the layers that hold more than their share, how much more.
+func fairShareExcess(t Totals) map[string]int64 {
+	excess := make(map[string]int64)
+	if len(t.ByLayer) == 0 || t.Target < 0 {
+		return excess
+	}
+
+	type layer struct {
+		name  string
+		bytes int64
+	}
+	layers := make([]layer, 0, len(t.ByLayer))
+	for name, lt := range t.ByLayer {
+		layers = append(layers, layer{name, lt.Bytes})
+	}
+	// Ascending, so that the layers which cannot use a full equal share
+	// are settled first and what they leave over is redivided.
+	sort.Slice(layers, func(a, b int) bool {
+		if layers[a].bytes != layers[b].bytes {
+			return layers[a].bytes < layers[b].bytes
+		}
+		return layers[a].name < layers[b].name
+	})
+
+	remaining := t.Target
+	for n, l := range layers {
+		left := int64(len(layers) - n)
+		share := remaining / left
+		if l.bytes <= share {
+			remaining -= l.bytes
+			continue
+		}
+		// Everything from here on holds at least this much, so they all
+		// settle at the same share.
+		for _, over := range layers[n:] {
+			excess[over.name] = over.bytes - share
+		}
+		break
+	}
+	return excess
+}
+
+func (c *proportionalCycle) Order(e Entry) int64 {
+	if c.excess[e.Layer()] <= 0 {
+		return NeverEvict // this layer is within its share
+	}
+	return e.At
+}
+
+// Select walks the candidates in order but stops taking from a layer once it
+// has given up its excess, so that trimming the worst offender does not turn
+// into evicting all of it.
+func (c *proportionalCycle) Select(cand []Entry, need int64) []Entry {
+	budget := make(map[string]int64, len(c.excess))
+	for name, e := range c.excess {
+		budget[name] = e
+	}
+	var (
+		out   []Entry
+		freed int64
+	)
+	for _, e := range cand {
+		if freed >= need {
+			break
+		}
+		layer := e.Layer()
+		if budget[layer] <= 0 {
+			continue
+		}
+		budget[layer] -= e.Size
+		freed += e.Size
+		out = append(out, e)
+	}
+	return out
+}

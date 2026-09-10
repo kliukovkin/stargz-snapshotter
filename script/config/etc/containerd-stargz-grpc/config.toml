@@ -21,4 +21,5 @@ image_service_path = "/run/containerd/containerd.sock"
 #bytes = 80000000000
 #high_watermark = 0.95
 #low_watermark = 0.85
-#policy = "lru"
+#policy = "lru"              # lru | 2q | proportional
+#promotion_window_sec = 600  # "2q" only

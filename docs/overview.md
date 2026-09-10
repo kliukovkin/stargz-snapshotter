@@ -345,6 +345,32 @@ policy = "lru"            # which chunks are given up first
 One budget covers both trees, because they share one partition and it is the
 partition running out that takes a node down.
 
+`policy` decides which chunks are given up first:
+
+| policy | what it evicts first |
+| --- | --- |
+| `lru` (default) | the globally least recently read chunk |
+| `2q` | chunks that have not been read again since they were cached, least recently read first, before anything that has |
+| `proportional` | the excess of the layers holding more than their fair share of the budget, least recently read first within each |
+
+`2q` is the scan-resistant one. A sequential pass over a large image writes
+each chunk and reads it once, so those chunks are never promoted and the pass
+evicts its own tail rather than the working sets of whatever else is running on
+the node. `promotion_window_sec` (default 600) is how soon after being cached a
+second read still counts as evidence of a working set; it cannot usefully be
+shorter than the index's one-minute last-access granularity.
+
+`proportional` divides the budget between cache directories - one per image
+layer - in max-min fair shares, and only takes from the layers that are over
+theirs, so one tenant cannot displace more than its own share.
+
+```toml
+[cache_accounting.budget]
+bytes = 80000000000
+policy = "2q"
+promotion_window_sec = 600
+```
+
 Eviction unlinks the chunk file and then removes it from the index, both from
 the same goroutine that commits index updates. Removing a chunk that is being
 read is safe: readers hold the file open, and POSIX keeps an unlinked file's
