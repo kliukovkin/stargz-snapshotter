@@ -220,16 +220,16 @@ func (c *Config) fillDefaults() {
 	if c.AccessBucket <= 0 {
 		c.AccessBucket = defaultAccessBucket
 	}
-	c.Budget.fillDefaults()
+	c.Budget.FillDefaults()
 }
 
-// fillDefaults fills in unset budget fields and clamps nonsensical ones.
+// FillDefaults fills in unset budget fields and clamps nonsensical ones.
 //
 // A misconfigured budget is clamped and logged rather than refused: the index
 // is also the only thing reporting occupancy, and refusing to account for a
 // cache because its watermarks are the wrong way round would be a worse
 // outcome than accounting for it with the defaults.
-func (b *BudgetConfig) fillDefaults() {
+func (b *BudgetConfig) FillDefaults() {
 	if b.HighWatermark <= 0 || b.HighWatermark > 1 {
 		if b.HighWatermark != 0 {
 			log.L.Warnf("cache accounting: high_watermark %v is out of range (0,1]; using %v",
@@ -255,10 +255,10 @@ func (b *BudgetConfig) fillDefaults() {
 // enabled reports whether the budget bounds the cache at all.
 func (b BudgetConfig) enabled() bool { return b.Bytes > 0 }
 
-// highBytes and lowBytes are the occupancy at which a cycle starts and the
+// HighBytes and LowBytes are the occupancy at which a cycle starts and the
 // occupancy it evicts down to.
-func (b BudgetConfig) highBytes() int64 { return int64(float64(b.Bytes) * b.HighWatermark) }
-func (b BudgetConfig) lowBytes() int64  { return int64(float64(b.Bytes) * b.LowWatermark) }
+func (b BudgetConfig) HighBytes() int64 { return int64(float64(b.Bytes) * b.HighWatermark) }
+func (b BudgetConfig) LowBytes() int64  { return int64(float64(b.Bytes) * b.LowWatermark) }
 
 type opKind uint8
 

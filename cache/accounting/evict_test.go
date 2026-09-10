@@ -609,7 +609,7 @@ func TestBudgetConfigDefaults(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := tt.in
-			got.fillDefaults()
+			got.FillDefaults()
 			if got.HighWatermark != tt.wantHigh || got.LowWatermark != tt.wantLow {
 				t.Errorf("got watermarks high=%v low=%v; want high=%v low=%v",
 					got.HighWatermark, got.LowWatermark, tt.wantHigh, tt.wantLow)

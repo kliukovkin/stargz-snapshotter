@@ -116,6 +116,14 @@ type Cycle interface {
 	Select(cand []Entry, need int64) []Entry
 }
 
+// NewPolicy resolves the policy named by cfg, filling in unset fields with
+// their defaults first. It is exported so that the replay simulator ranks
+// victims with exactly the code a node runs, rather than with a copy of it.
+func NewPolicy(cfg BudgetConfig) Policy {
+	cfg.FillDefaults()
+	return policyByName(cfg.Policy, cfg)
+}
+
 // policyByName resolves a configured policy name. An unknown name falls back
 // to the default with a warning rather than refusing to start: the alternative
 // is a node whose cache is unbounded because of a typo.

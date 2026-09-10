@@ -89,10 +89,10 @@ func (i *Index) evictIfNeeded() {
 	if !i.cfg.Budget.enabled() || i.rebuilding.Load() {
 		return
 	}
-	if i.usedBytes() <= i.cfg.Budget.highBytes() {
+	if i.usedBytes() <= i.cfg.Budget.HighBytes() {
 		return
 	}
-	i.evictTo(i.cfg.Budget.lowBytes(), maxEvictPerCycle)
+	i.evictTo(i.cfg.Budget.LowBytes(), maxEvictPerCycle)
 }
 
 // Reclaim asks for cached bytes to be given up now, because a cache write has
@@ -156,7 +156,7 @@ func (i *Index) serveReclaim(req *reclaimReq) {
 	if i.rebuilding.Load() {
 		return
 	}
-	want := i.cfg.Budget.highBytes() - i.cfg.Budget.lowBytes()
+	want := i.cfg.Budget.HighBytes() - i.cfg.Budget.LowBytes()
 	if want < minEmergencyBytes {
 		want = minEmergencyBytes
 	}
