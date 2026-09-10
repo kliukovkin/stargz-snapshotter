@@ -211,11 +211,19 @@ func newAccountant(root string, cfg config.Config) cache.Accountant {
 	if !cfg.CacheAccounting.Enable {
 		return nil
 	}
+	budget := cfg.CacheAccounting.Budget
 	index, err := accounting.New(accounting.Config{
 		Root:          root,
 		FlushInterval: time.Duration(cfg.CacheAccounting.FlushIntervalSec) * time.Second,
 		QueueSize:     cfg.CacheAccounting.QueueSize,
 		ForceRebuild:  cfg.CacheAccounting.RebuildOnStart,
+		Budget: accounting.BudgetConfig{
+			Bytes:           budget.Bytes,
+			HighWatermark:   budget.HighWatermark,
+			LowWatermark:    budget.LowWatermark,
+			Policy:          budget.Policy,
+			PromotionWindow: time.Duration(budget.PromotionWindowSec) * time.Second,
+		},
 	})
 	if err != nil {
 		log.L.WithError(err).Error("failed to enable cache accounting; cache occupancy will not be reported")

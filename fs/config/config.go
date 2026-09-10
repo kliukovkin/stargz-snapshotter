@@ -179,6 +179,43 @@ type CacheAccountingConfig struct {
 	// tree at startup, instead of only when it is missing, unusable, or
 	// inconsistent with the tree. Default is false.
 	RebuildOnStart bool `toml:"rebuild_on_start" json:"rebuild_on_start"`
+
+	// Budget bounds how much disk the on-disk blob cache may hold. With
+	// its zero value nothing is ever evicted, which is accounting-only
+	// behaviour.
+	Budget CacheBudgetConfig `toml:"budget" json:"budget"`
+}
+
+// CacheBudgetConfig bounds the on-disk blob cache and configures how it is
+// brought back under that bound.
+//
+// One budget covers both cache trees ("httpcache" and "fscache"): they share
+// one partition, and it is exhaustion of the partition, not of either tree,
+// that takes a node down. The per-tree breakdown stays visible in the metrics.
+type CacheBudgetConfig struct {
+	// Bytes is how much the two cache trees together may hold. Default is
+	// 0, which means unbounded: occupancy is accounted for and reported,
+	// but nothing is ever removed.
+	Bytes int64 `toml:"bytes" json:"bytes"`
+
+	// HighWatermark is the fraction of Bytes above which eviction starts.
+	// Default is 0.95.
+	HighWatermark float64 `toml:"high_watermark" json:"high_watermark"`
+
+	// LowWatermark is the fraction of Bytes eviction stops at. The gap
+	// between the watermarks is hysteresis: without it, every write past
+	// the budget would start a cycle. Default is 0.85.
+	LowWatermark float64 `toml:"low_watermark" json:"low_watermark"`
+
+	// Policy chooses which chunks are given up first: "lru", "2q" or
+	// "proportional". Default is "lru".
+	Policy string `toml:"policy" json:"policy"`
+
+	// PromotionWindowSec is how long (in seconds) after a chunk is cached
+	// a second read still counts as evidence that it belongs to a working
+	// set rather than to a one-off sweep. Only the "2q" policy reads it.
+	// Default is 600.
+	PromotionWindowSec int64 `toml:"promotion_window_sec" json:"promotion_window_sec"`
 }
 
 // FuseConfig is configuration for FUSE fs.

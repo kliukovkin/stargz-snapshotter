@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/containerd/log"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -100,7 +101,7 @@ const (
 
 	// schemaVersion is bumped whenever the on-disk layout below changes.
 	// A mismatch forces a rebuild rather than an upgrade.
-	schemaVersion = 1
+	schemaVersion = 2
 
 	// publishInterval bounds how often the snapshot that Stats returns is
 	// rebuilt. Rebuilding it copies the last-access buckets, of which there
@@ -111,6 +112,10 @@ const (
 	defaultFlushInterval = 5 * time.Second
 	defaultQueueSize     = 8192
 	defaultAccessBucket  = time.Minute
+
+	defaultHighWatermark   = 0.95
+	defaultLowWatermark    = 0.85
+	defaultPromotionWindow = 10 * time.Minute
 
 	// maxBatch bounds how many updates are applied in a single bolt
 	// transaction, so that a burst cannot hold the write lock for long.
@@ -166,6 +171,43 @@ type Config struct {
 	// ForceRebuild skips the validity checks and always rebuilds the index
 	// by scanning the cache tree at startup.
 	ForceRebuild bool
+
+	// Budget bounds how much the two cache trees together may hold. Its
+	// zero value leaves the cache unbounded, which is accounting-only
+	// behaviour: nothing is ever removed.
+	Budget BudgetConfig
+}
+
+// BudgetConfig bounds the on-disk blob cache.
+//
+// One budget spans both cache trees, because they share one partition and the
+// failure being eliminated is exhaustion of that partition. The per-tree
+// breakdown stays visible in the metrics.
+type BudgetConfig struct {
+	// Bytes is the budget. Zero (the default) means unbounded: the index
+	// accounts for the cache but never removes anything from it.
+	Bytes int64
+
+	// HighWatermark is the fraction of Bytes above which eviction starts.
+	// Default is 0.95.
+	HighWatermark float64
+
+	// LowWatermark is the fraction of Bytes eviction stops at. The gap
+	// between the two is hysteresis: without it every write past the
+	// budget would trigger a cycle. Default is 0.85.
+	LowWatermark float64
+
+	// Policy names the eviction policy. Default is "lru".
+	Policy string
+
+	// PromotionWindow is how long after a chunk is cached a second read
+	// still counts as evidence that it belongs to a working set rather
+	// than to a sweep. Only the "2q" policy reads it. Default is 10m.
+	//
+	// It cannot usefully be shorter than AccessBucket: a read in the same
+	// last-access bucket as the add is dropped by the repeat-access filter
+	// and never reaches the index.
+	PromotionWindow time.Duration
 }
 
 func (c *Config) fillDefaults() {
@@ -178,7 +220,45 @@ func (c *Config) fillDefaults() {
 	if c.AccessBucket <= 0 {
 		c.AccessBucket = defaultAccessBucket
 	}
+	c.Budget.fillDefaults()
 }
+
+// fillDefaults fills in unset budget fields and clamps nonsensical ones.
+//
+// A misconfigured budget is clamped and logged rather than refused: the index
+// is also the only thing reporting occupancy, and refusing to account for a
+// cache because its watermarks are the wrong way round would be a worse
+// outcome than accounting for it with the defaults.
+func (b *BudgetConfig) fillDefaults() {
+	if b.HighWatermark <= 0 || b.HighWatermark > 1 {
+		if b.HighWatermark != 0 {
+			log.L.Warnf("cache accounting: high_watermark %v is out of range (0,1]; using %v",
+				b.HighWatermark, defaultHighWatermark)
+		}
+		b.HighWatermark = defaultHighWatermark
+	}
+	if b.LowWatermark <= 0 || b.LowWatermark > b.HighWatermark {
+		if b.LowWatermark != 0 {
+			log.L.Warnf("cache accounting: low_watermark %v is out of range (0,high_watermark]; using %v",
+				b.LowWatermark, min(defaultLowWatermark, b.HighWatermark))
+		}
+		b.LowWatermark = min(defaultLowWatermark, b.HighWatermark)
+	}
+	if b.Policy == "" {
+		b.Policy = DefaultPolicyName
+	}
+	if b.PromotionWindow <= 0 {
+		b.PromotionWindow = defaultPromotionWindow
+	}
+}
+
+// enabled reports whether the budget bounds the cache at all.
+func (b BudgetConfig) enabled() bool { return b.Bytes > 0 }
+
+// highBytes and lowBytes are the occupancy at which a cycle starts and the
+// occupancy it evicts down to.
+func (b BudgetConfig) highBytes() int64 { return int64(float64(b.Bytes) * b.HighWatermark) }
+func (b BudgetConfig) lowBytes() int64  { return int64(float64(b.Bytes) * b.LowWatermark) }
 
 type opKind uint8
 
@@ -234,6 +314,23 @@ type Stats struct {
 	// Rebuilding reports whether the initial load or a rebuild scan is
 	// still running. Occupancy is incomplete while it is true.
 	Rebuilding bool
+
+	// Budget is the configured byte budget across both cache trees, or 0
+	// when the cache is unbounded.
+	Budget int64
+
+	// Policy is the name of the eviction policy in force.
+	Policy string
+
+	// Evicted is what eviction has removed since this process started,
+	// per cache type.
+	Evicted map[CacheType]EvictStats
+}
+
+// EvictStats counts what eviction has removed from one cache type.
+type EvictStats struct {
+	Chunks int64
+	Bytes  int64
 }
 
 // Index is a durable index over the on-disk blob cache.
@@ -268,6 +365,21 @@ type Index struct {
 	pinMu sync.Mutex
 	pins  map[string]int
 
+	// policy, pending, evictBuf and evicted belong to the writer
+	// goroutine; see evict.go.
+	policy   Policy
+	pending  []Entry
+	evictBuf []Entry
+	evicted  [numCacheTypes]EvictStats
+
+	// reclaim carries emergency eviction requests. It is deliberately not
+	// the update queue: a cache write failing for want of space is exactly
+	// the moment that queue is least likely to have room.
+	reclaim     chan *reclaimReq
+	reclaimMu   sync.Mutex
+	reclaimLast time.Time
+	reclaimGot  int64
+
 	// touched filters out repeat accesses to the same chunk within one
 	// last-access bucket. See seenRecently.
 	touched [touchFilterSize]atomic.Uint64
@@ -275,6 +387,11 @@ type Index struct {
 	dropped    atomic.Int64
 	rebuilds   atomic.Int64
 	rebuilding atomic.Bool
+
+	// now reads the clock. It is a field so that tests can drive the
+	// index's notion of recency, which is otherwise only observable by
+	// waiting for it.
+	now func() int64
 }
 
 type typeAgg struct {
@@ -303,12 +420,15 @@ func New(cfg Config) (*Index, error) {
 		cfg:        cfg,
 		rootPrefix: cfg.Root + string(filepath.Separator),
 
-		db:     db,
-		ops:    make(chan op, cfg.QueueSize),
-		wake:   make(chan struct{}, 1),
-		closed: make(chan struct{}),
-		done:   make(chan struct{}),
-		pins:   make(map[string]int),
+		db:      db,
+		ops:     make(chan op, cfg.QueueSize),
+		wake:    make(chan struct{}, 1),
+		closed:  make(chan struct{}),
+		done:    make(chan struct{}),
+		pins:    make(map[string]int),
+		policy:  policyByName(cfg.Budget.Policy, cfg.Budget),
+		reclaim: make(chan *reclaimReq),
+		now:     func() int64 { return time.Now().Unix() },
 	}
 	for t := range i.agg {
 		i.agg[t].byTime = make(map[int64]int64)
@@ -328,7 +448,7 @@ func (i *Index) Added(path string, size int64) {
 	if !ok {
 		return
 	}
-	now := time.Now().Unix()
+	now := i.now()
 	i.seenRecently(key, i.bucketOf(now)) // this counts as the first access
 	i.send(op{kind: opAdd, key: key, size: size, at: now})
 }
@@ -343,7 +463,7 @@ func (i *Index) Accessed(path string) {
 	if !ok {
 		return
 	}
-	now := time.Now().Unix()
+	now := i.now()
 	if i.seenRecently(key, i.bucketOf(now)) {
 		return
 	}
@@ -549,6 +669,9 @@ func (i *Index) publishNow() {
 	s := Stats{
 		ByType:       make(map[CacheType]TypeStats, len(CacheTypes())),
 		AccessBucket: i.cfg.AccessBucket,
+		Budget:       i.cfg.Budget.Bytes,
+		Policy:       i.policy.Name(),
+		Evicted:      make(map[CacheType]EvictStats, len(CacheTypes())),
 	}
 	for _, t := range CacheTypes() {
 		a := &i.agg[t]
@@ -557,6 +680,7 @@ func (i *Index) publishNow() {
 			buckets[k] = v
 		}
 		s.ByType[t] = TypeStats{Bytes: a.bytes, Count: a.count, AgeBuckets: buckets}
+		s.Evicted[t] = i.evicted[t]
 	}
 	i.statsMu.Lock()
 	i.stats = s

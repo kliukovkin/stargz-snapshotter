@@ -323,6 +323,36 @@ queue_size = 8192        # depth of the update queue
 rebuild_on_start = false # always rescan the cache tree at startup
 ```
 
+### Bounding the cache
+
+With a budget configured, the accounting index also evicts: when the two cache
+trees together hold more than `bytes * high_watermark`, cached chunks are
+removed until they hold less than `bytes * low_watermark`. The gap between the
+watermarks is hysteresis - without it, every write past the budget would start
+a cycle. The default budget is `0`, which means unbounded: occupancy is
+reported, and nothing is ever removed.
+
+```toml
+[cache_accounting]
+enable = true
+[cache_accounting.budget]
+bytes = 80000000000       # 0 (the default) leaves the cache unbounded
+high_watermark = 0.95     # start evicting above bytes * high_watermark
+low_watermark = 0.85      # evict down to bytes * low_watermark
+policy = "lru"            # which chunks are given up first
+```
+
+One budget covers both trees, because they share one partition and it is the
+partition running out that takes a node down.
+
+Eviction unlinks the chunk file and then removes it from the index, both from
+the same goroutine that commits index updates. Removing a chunk that is being
+read is safe: readers hold the file open, and POSIX keeps an unlinked file's
+data alive until the last descriptor is closed. A chunk whose fetch is still in
+flight is never removed. A crash between the unlink and the index update leaves
+an index entry with no file, which the next read of that chunk corrects by
+missing, and a rebuild scan corrects completely.
+
 ## Make your remote snapshotter
 
 It isn't difficult for you to implement your remote snapshotter using [our general snapshotter package](/snapshot) without considering the protocol between that and containerd.

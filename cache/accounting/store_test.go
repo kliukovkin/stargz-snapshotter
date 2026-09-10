@@ -195,7 +195,7 @@ func addToTestDB(t *testing.T, path string, n int) {
 func putN(b *bolt.Bucket, from, to int) error {
 	for i := from; i < to; i++ {
 		key := fmt.Sprintf("%s/dir/%02x/%064x", FSCacheDirname, i&0xff, i)
-		if err := b.Put([]byte(key), encodeRecord(int64(i), int64(i), CacheTypeFS)); err != nil {
+		if err := b.Put([]byte(key), encodeRecord(record{size: int64(i), at: int64(i), addedAt: int64(i), cacheType: CacheTypeFS})); err != nil {
 			return err
 		}
 	}

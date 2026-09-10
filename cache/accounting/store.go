@@ -52,23 +52,52 @@ var (
 	keyFlushed = []byte("flushed")
 )
 
-const recordSize = 17 // int64 size + int64 last access + uint8 cache type
+// record is what the index stores about one cached chunk.
+//
+// addedAt and firstHitAt exist for the eviction policies rather than for
+// reporting: together they say whether a chunk was ever read again after it
+// was cached, and how long that took, which is what separates a sweep's
+// write-once chunks from a resident working set. They are stored rather than
+// derived so that a policy stays a pure function of the index.
+type record struct {
+	size int64
+	// at is the last observed access, in unix seconds.
+	at int64
+	// addedAt is when the chunk entered the cache, in unix seconds. A
+	// rebuild scan cannot know it and uses the scan time.
+	addedAt int64
+	// firstHitAt is the first observed access strictly after addedAt, in
+	// unix seconds; zero if the chunk has not been read since it was
+	// cached. Its resolution is bounded below by the repeat-access filter
+	// (see Index.seenRecently): a read in the same last-access bucket as
+	// the add is not reported at all.
+	firstHitAt int64
+	cacheType  CacheType
+}
 
-func encodeRecord(size, at int64, t CacheType) []byte {
+const recordSize = 33 // four int64 timestamps/sizes + uint8 cache type
+
+func encodeRecord(r record) []byte {
 	var b [recordSize]byte
-	binary.BigEndian.PutUint64(b[0:8], uint64(size))
-	binary.BigEndian.PutUint64(b[8:16], uint64(at))
-	b[16] = byte(t)
+	binary.BigEndian.PutUint64(b[0:8], uint64(r.size))
+	binary.BigEndian.PutUint64(b[8:16], uint64(r.at))
+	binary.BigEndian.PutUint64(b[16:24], uint64(r.addedAt))
+	binary.BigEndian.PutUint64(b[24:32], uint64(r.firstHitAt))
+	b[32] = byte(r.cacheType)
 	return b[:]
 }
 
-func decodeRecord(b []byte) (size, at int64, t CacheType, ok bool) {
+func decodeRecord(b []byte) (record, bool) {
 	if len(b) != recordSize {
-		return 0, 0, CacheTypeUnknown, false
+		return record{}, false
 	}
-	return int64(binary.BigEndian.Uint64(b[0:8])),
-		int64(binary.BigEndian.Uint64(b[8:16])),
-		CacheType(b[16]), true
+	return record{
+		size:       int64(binary.BigEndian.Uint64(b[0:8])),
+		at:         int64(binary.BigEndian.Uint64(b[8:16])),
+		addedAt:    int64(binary.BigEndian.Uint64(b[16:24])),
+		firstHitAt: int64(binary.BigEndian.Uint64(b[24:32])),
+		cacheType:  CacheType(b[32]),
+	}, true
 }
 
 func putInt64(b *bolt.Bucket, key []byte, v int64) error {
@@ -299,6 +328,11 @@ buffering:
 			} else {
 				i.dropped.Add(1)
 			}
+		case r := <-i.reclaim:
+			// Occupancy is not known yet, so there is nothing to
+			// choose victims by. Answer rather than leave a cache
+			// write waiting out its timeout.
+			close(r.done)
 		case <-startupDone:
 			break buffering
 		case <-i.closed:
@@ -324,6 +358,8 @@ buffering:
 			i.drain()
 		case <-i.wake:
 			i.drain()
+		case r := <-i.reclaim:
+			i.serveReclaim(r)
 		case <-i.closed:
 			i.drain()
 			return
@@ -394,6 +430,9 @@ func (i *Index) apply(ops []op) {
 			i.addAgg(d.cacheType, d.size, d.bucket, d.delta)
 		}
 	}
+	// Occupancy has just changed, which is the only thing that can put the
+	// cache over its budget.
+	i.evictIfNeeded()
 	i.publish()
 	for _, o := range ops {
 		if o.ack == nil {
@@ -411,11 +450,15 @@ func (i *Index) applyOp(chunks, dirs *bolt.Bucket, o op) ([]aggDelta, error) {
 	case opAdd:
 		var deltas []aggDelta
 		key := []byte(o.key)
-		if size, at, t, ok := decodeRecord(chunks.Get(key)); ok {
-			deltas = append(deltas, aggDelta{t, size, i.bucketOf(at), -1})
+		if old, ok := decodeRecord(chunks.Get(key)); ok {
+			deltas = append(deltas, aggDelta{old.cacheType, old.size, i.bucketOf(old.at), -1})
 		}
+		// A re-add is fresh content at this path, so its history starts
+		// again: nothing has read *this* copy yet.
 		t := cacheTypeOfKey(o.key)
-		if err := chunks.Put(key, encodeRecord(o.size, o.at, t)); err != nil {
+		if err := chunks.Put(key, encodeRecord(record{
+			size: o.size, at: o.at, addedAt: o.at, cacheType: t,
+		})); err != nil {
 			return nil, err
 		}
 		if d, ok := dirKeyOf(o.key); ok {
@@ -427,7 +470,7 @@ func (i *Index) applyOp(chunks, dirs *bolt.Bucket, o op) ([]aggDelta, error) {
 
 	case opTouch:
 		key := []byte(o.key)
-		size, at, t, ok := decodeRecord(chunks.Get(key))
+		r, ok := decodeRecord(chunks.Get(key))
 		if !ok {
 			// Not indexed: either it predates the index and the
 			// rebuild scan has not reached it, or its addition was
@@ -435,15 +478,28 @@ func (i *Index) applyOp(chunks, dirs *bolt.Bucket, o op) ([]aggDelta, error) {
 			// here; the next rebuild picks it up.
 			return nil, nil
 		}
-		if i.bucketOf(at) == i.bucketOf(o.at) {
-			return nil, nil // same age bucket, nothing observable changes
+		sameBucket := i.bucketOf(r.at) == i.bucketOf(o.at)
+		// The first read after the chunk was cached is what promotes it
+		// out of a scan-resistant policy's probation, so it is recorded
+		// even when the age bucket does not move.
+		firstHit := r.firstHitAt == 0 && o.at > r.addedAt
+		if sameBucket && !firstHit {
+			return nil, nil // nothing observable changes
 		}
-		if err := chunks.Put(key, encodeRecord(size, o.at, t)); err != nil {
+		upd := r
+		upd.at = o.at
+		if firstHit {
+			upd.firstHitAt = o.at
+		}
+		if err := chunks.Put(key, encodeRecord(upd)); err != nil {
 			return nil, err
 		}
+		if sameBucket {
+			return nil, nil
+		}
 		return []aggDelta{
-			{t, size, i.bucketOf(at), -1},
-			{t, size, i.bucketOf(o.at), 1},
+			{r.cacheType, r.size, i.bucketOf(r.at), -1},
+			{r.cacheType, r.size, i.bucketOf(o.at), 1},
 		}, nil
 
 	case opRemoveAll:
@@ -451,8 +507,8 @@ func (i *Index) applyOp(chunks, dirs *bolt.Bucket, o op) ([]aggDelta, error) {
 		prefix := []byte(o.key + "/")
 		c := chunks.Cursor()
 		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			if size, at, t, ok := decodeRecord(v); ok {
-				deltas = append(deltas, aggDelta{t, size, i.bucketOf(at), -1})
+			if r, ok := decodeRecord(v); ok {
+				deltas = append(deltas, aggDelta{r.cacheType, r.size, i.bucketOf(r.at), -1})
 			}
 			if err := c.Delete(); err != nil {
 				return nil, err

@@ -143,11 +143,11 @@ func (i *Index) load() error {
 			if i.stopping() {
 				return errClosed
 			}
-			size, at, t, ok := decodeRecord(v)
+			r, ok := decodeRecord(v)
 			if !ok {
 				return errors.New("index contains a malformed record")
 			}
-			i.addAgg(t, size, i.bucketOf(at), 1)
+			i.addAgg(r.cacheType, r.size, i.bucketOf(r.at), 1)
 			return nil
 		})
 	})
@@ -264,7 +264,9 @@ func (i *Index) writeScanned(batch []scanned, now int64) error {
 		chunks := tx.Bucket(bucketChunks)
 		dirs := tx.Bucket(bucketDirs)
 		for _, s := range batch {
-			if err := chunks.Put([]byte(s.key), encodeRecord(s.size, now, s.cacheType)); err != nil {
+			if err := chunks.Put([]byte(s.key), encodeRecord(record{
+				size: s.size, at: now, addedAt: now, cacheType: s.cacheType,
+			})); err != nil {
 				return err
 			}
 			if d, ok := dirKeyOf(s.key); ok {
