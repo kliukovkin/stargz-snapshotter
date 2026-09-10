@@ -628,6 +628,8 @@ func (b *blob) cacheChunkData(chunk region, r io.Reader, fr fetcher, allData map
 		return b.skippedCaching(chunk, fetched, err)
 	}
 
+	// Kept, so it counts towards FetchedSize. The pass-through paths below
+	// deliberately do not do this; see skippedCaching.
 	b.fetchedRegionSetMu.Lock()
 	b.fetchedRegionSet.add(chunk)
 	b.fetchedRegionSetMu.Unlock()
@@ -652,9 +654,29 @@ func (b *blob) serveUncached(chunk region, r io.Reader, dest io.Writer, fetched 
 }
 
 // skippedCaching records that a chunk was fetched and handed to the reader but
-// not cached. The read succeeds; the chunk is simply not there for the next
-// reader, and is deliberately not counted as fetched, because the layer really
-// does still have to fetch it again.
+// not kept. The read succeeds; the chunk is simply not there for the next
+// reader of it.
+//
+// Two sets track chunks here and they are not the same set, which is worth
+// being explicit about because their names invite the confusion:
+//
+//   - fetched is local to one fetchRegions call and means "this requested
+//     region has been dealt with in this pass". Marking it is load-bearing:
+//     fetchRegions ends by failing with "failed to fetch region" for anything
+//     still false, which blob.ReadAt turns into an error and fs/layer turns
+//     into EIO - exactly the failure serving the chunk uncached exists to
+//     avoid. Its *membership*, which is what cacheChunkData and
+//     handleSharedFetch read, is fixed when fetchRegions pre-populates it and
+//     is unaffected by this.
+//
+//   - b.fetchedRegionSet is per-blob and means "this region is in the cache".
+//     A chunk that was not cached is deliberately left out of it, so
+//     FetchedSize keeps saying the layer is incomplete - which it is. That
+//     costs an extra connectivity check in fs/fs.go while the layer looks
+//     unfinished, and understates fetchedPercent in .stargz-status. It does
+//     not affect prefetch: cacheAt decides what to fetch by probing the cache
+//     per chunk, not by consulting this set, so a chunk served uncached is
+//     refetched when something asks for it again, which is correct.
 func (b *blob) skippedCaching(chunk region, fetched map[region]bool, cause error) error {
 	cachemetrics.IncCacheWriteSkipped(cause)
 	fetched[chunk] = true

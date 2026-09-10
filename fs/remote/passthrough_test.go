@@ -19,8 +19,10 @@ package remote
 import (
 	"bytes"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -255,5 +257,103 @@ func TestConcurrentReadsSurviveAFailingCacheWrite(t *testing.T) {
 		if !bytes.Equal(got[k], []byte(content)) {
 			t.Errorf("reader %d got the wrong bytes", k)
 		}
+	}
+}
+
+// TestJoinedCallerIsServedAChunkThatCouldNotBeCached is the interaction between
+// pass-through and the singleflight group, which is the one place where a chunk
+// that could not be cached affects somebody other than the caller who fetched
+// it.
+//
+// A caller that arrives while an identical range is already being fetched joins
+// that fetch instead of issuing its own, and then takes the result out of the
+// cache - which is exactly where a chunk that could not be cached is not. It
+// must still get its bytes, at the price of fetching the range again.
+//
+// The join is proved rather than assumed: the leader is held inside the round
+// tripper, and while it is held the request count must stay at one even though
+// the second caller is running. A caller that had not joined would have issued
+// its own request there and then.
+func TestJoinedCallerIsServedAChunkThatCouldNotBeCached(t *testing.T) {
+	content := sampleData1
+	c := newFailingCache(failOnWrite, syscall.ENOSPC)
+
+	var (
+		requests atomic.Int64
+		release  = make(chan struct{})
+		inner    = multiRoundTripper(t, []byte(content), allowMultiRange(true))
+	)
+	held := RoundTripFunc(func(req *http.Request) *http.Response {
+		if requests.Add(1) == 1 {
+			<-release // hold the first fetch open
+		}
+		return inner(req)
+	})
+	b := newBlobWithCache(int64(len(content)), sampleChunkSize, held, c)
+
+	read := func(out *[]byte, err *error) func() {
+		return func() {
+			p := make([]byte, len(content))
+			_, e := b.ReadAt(p, 0)
+			*out, *err = p, e
+		}
+	}
+
+	var (
+		wg                     sync.WaitGroup
+		leaderBuf, followerBuf []byte
+		leaderErr, followerErr error
+	)
+	wg.Add(1)
+	go func() { defer wg.Done(); read(&leaderBuf, &leaderErr)() }()
+
+	waitFor(t, "the leader to reach the registry", func() bool { return requests.Load() == 1 })
+
+	wg.Add(1)
+	go func() { defer wg.Done(); read(&followerBuf, &followerErr)() }()
+
+	// Give the second caller time to reach the singleflight group and block
+	// on it. If it had not joined, it would have made its own request by now
+	// and the count would have moved.
+	time.Sleep(200 * time.Millisecond)
+	if n := requests.Load(); n != 1 {
+		t.Fatalf("%d requests were in flight while the leader was held; the second caller did not join", n)
+	}
+
+	close(release)
+	wg.Wait()
+
+	for _, tc := range []struct {
+		name string
+		got  []byte
+		err  error
+	}{
+		{"leader", leaderBuf, leaderErr},
+		{"joined caller", followerBuf, followerErr},
+	} {
+		if tc.err != nil && tc.err != io.EOF {
+			t.Errorf("%s failed although only the cache was broken: %v", tc.name, tc.err)
+			continue
+		}
+		if !bytes.Equal(tc.got, []byte(content)) {
+			t.Errorf("%s got %q; want %q", tc.name, tc.got, content)
+		}
+	}
+
+	// And the documented price: the joined caller found nothing in the cache
+	// to copy, so it fetched the range itself rather than failing.
+	if n := requests.Load(); n < 2 {
+		t.Errorf("the range was fetched %d time(s); the joined caller should have had to refetch it", n)
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
