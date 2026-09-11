@@ -168,10 +168,7 @@ func main() {
 				log.G(ctx).WithError(err).Fatalf("failed to find fusemanager bin")
 			}
 		}
-		fmAddr := fuseManagerConfig.Address
-		if fmAddr == "" {
-			fmAddr = defaultFuseManagerAddress
-		}
+		fmAddr := fuseManagerAddress(fuseManagerConfig)
 
 		if !filepath.IsAbs(fmAddr) {
 			log.G(ctx).WithError(err).Fatalf("fuse manager address must be an absolute path: %s", fmAddr)
@@ -290,6 +287,34 @@ func main() {
 	log.G(ctx).Info("Exiting")
 }
 
+// fuseManagerAddress is the path of the fuse manager's gRPC socket. Both the
+// client that talks to the manager and the metrics endpoint that federates from
+// it have to agree on it, so they resolve the default through here.
+func fuseManagerAddress(c FuseManagerConfig) string {
+	if c.Address == "" {
+		return defaultFuseManagerAddress
+	}
+	return c.Address
+}
+
+// metricsHandler is what metrics_address serves.
+//
+// Without the fuse manager the snapshotter's own registry holds everything. With
+// it, the filesystem runs in the manager process and registers the C1 accounting
+// and C2 eviction metrics there instead, so this endpoint would answer scrapes
+// with every stargz_cache_* and stargz_fs_cache_* series missing - which is what
+// spike v5 observed on a live node while eviction was in fact running. Federating
+// from the manager keeps one documented endpoint that carries both halves, so
+// dashboards, the alert rules in docs/overview.md and cmd/stargz-cache-events do
+// not have to know which process a metric happens to live in.
+func metricsHandler(config snapshotterConfig) http.Handler {
+	h := metrics.Handler()
+	if !config.FuseManagerConfig.Enable {
+		return h
+	}
+	return fusemanager.Federate(h, fusemanager.MetricsSocketPath(fuseManagerAddress(config.FuseManagerConfig)))
+}
+
 func serve(ctx context.Context, rpc *grpc.Server, addr string, rs snapshots.Snapshotter, config snapshotterConfig) (bool, error) {
 	// Convert the snapshotter to a gRPC service,
 	snsvc := snapshotservice.FromSnapshotter(rs)
@@ -316,7 +341,7 @@ func serve(ctx context.Context, rpc *grpc.Server, addr string, rs snapshots.Snap
 			return false, fmt.Errorf("failed to get listener for metrics endpoint: %w", err)
 		}
 		m := http.NewServeMux()
-		m.Handle("/metrics", metrics.Handler())
+		m.Handle("/metrics", metricsHandler(config))
 		go func() {
 			if err := http.Serve(l, m); err != nil {
 				errCh <- fmt.Errorf("error on serving metrics via socket %q: %w", addr, err)

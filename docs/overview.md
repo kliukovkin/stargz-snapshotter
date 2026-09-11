@@ -119,6 +119,13 @@ address = "/run/containerd-stargz-grpc/fuse-manager.sock"
 path = "/usr/local/bin/stargz-fuse-manager"
 ```
 
+Because the filesystem runs in the manager's process, so does everything it
+measures. The manager exposes its Prometheus registry on a socket beside its
+gRPC one - `fuse-manager-metrics.sock`, derived from `address` - and the
+snapshotter's `metrics_address` federates from it, so [the cache metrics](#cache-accounting)
+stay on the single documented endpoint. `[fuse_manager] metrics_address` is a
+separate, optional TCP endpoint for scraping the manager directly.
+
 ## Killing and restarting Stargz Snapshotter
 
 Stargz Snapshotter works as a FUSE server for the snapshots.
@@ -307,6 +314,22 @@ Once enabled, the following metrics are exported on the metrics endpoint (see `m
 | `stargz_cache_index_rebuild_in_progress` | gauge | 1 while a load or rebuild scan is running |
 | `stargz_cache_pinned_chunks` | gauge | chunks held by an in-flight fetch |
 | `stargz_fs_blob_fetch_errors_total{errno}` | counter | failed blob reads, by errno |
+
+All of them come from the one endpoint `metrics_address` names, including when
+`[fuse_manager]` is enabled. That is worth stating explicitly, because in that
+mode the filesystem - and with it this index - runs in the `stargz-fuse-manager`
+process rather than in `containerd-stargz-grpc`, so the series are registered
+somewhere other than where they are served. The snapshotter federates them: the
+manager exposes its registry on a socket beside its gRPC one
+(`fuse-manager-metrics.sock`), and a scrape of `metrics_address` returns the
+snapshotter's own metrics followed by the manager's `stargz_*` series. Nothing
+needs configuring for this, and `[fuse_manager] metrics_address` remains
+available for scraping the manager directly.
+
+If the manager is unreachable the scrape still succeeds and simply carries no
+cache series - so an endpoint answering with `stargz_cache_*` absent while
+`[cache_accounting]` is enabled means the manager is down, not that accounting
+is off.
 
 Two properties are worth knowing about:
 

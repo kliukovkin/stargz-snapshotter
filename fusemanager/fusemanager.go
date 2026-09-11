@@ -214,6 +214,18 @@ func runFuseManager(ctx context.Context) error {
 		}()
 	}
 
+	// Always expose the registry on a socket beside the gRPC one, whether or not
+	// the optional TCP endpoint is configured. In fuse_manager mode the whole
+	// filesystem - and with it the C1 accounting and C2 eviction metrics - lives
+	// here, so without this the snapshotter's documented metrics_address has
+	// nothing to federate and those series simply do not exist anywhere an
+	// operator looks. Failing to expose them must not keep mounts from working.
+	if ml, err := serveMetricsSocket(ctx, MetricsSocketPath(address), metrics.Handler()); err != nil {
+		log.G(ctx).WithError(err).Warn("the fuse manager's metrics will not be reachable from the snapshotter")
+	} else {
+		defer ml.Close()
+	}
+
 	server := grpc.NewServer()
 	fm, err := NewFuseManager(ctx, l, server, fuseStoreAddr, address)
 	if err != nil {

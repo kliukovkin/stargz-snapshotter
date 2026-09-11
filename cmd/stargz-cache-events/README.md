@@ -68,6 +68,19 @@ rules:
 `-dry-run` prints what it would post instead of posting it, which is how to tune
 the thresholds against a real node without writing to its cluster.
 
+### With `[fuse_manager]` enabled
+
+`-metrics-url` stays the snapshotter's `metrics_address` either way. In fuse
+manager mode the cache metrics are produced by the `stargz-fuse-manager`
+process, and the snapshotter federates them onto that endpoint, so nothing here
+changes.
+
+What does change is how a silent agent should be read: if the manager is not
+running, the snapshotter's endpoint answers normally with no `stargz_cache_*`
+series at all, and an agent that finds no occupancy metric reports nothing
+rather than reporting a problem. A node whose events have gone quiet is worth
+checking against the endpoint directly before concluding its cache is healthy.
+
 ## Deliberately out of scope for v1: pod attribution
 
 The events say the *node's* cache is under pressure. They do not say which pod
