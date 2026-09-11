@@ -219,6 +219,10 @@ func newAccountant(root string, cfg config.Config) cache.Accountant {
 	if !cfg.CacheAccounting.Enable {
 		return nil
 	}
+	// The accounting package cannot import the metrics package, so the hook
+	// is wired here, where both are already in scope.
+	accounting.OnIndexLockRetry = cachemetrics.IncIndexLockRetry
+
 	budget := cfg.CacheAccounting.Budget
 	index, err := accounting.New(accounting.Config{
 		Root:          root,

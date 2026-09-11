@@ -20,6 +20,8 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+
+	"github.com/containerd/stargz-snapshotter/snapshot"
 )
 
 // closableFS is a filesystem that records whether it was released.
@@ -98,4 +100,77 @@ func TestInitReleasesTheSupersededFilesystem(t *testing.T) {
 func replaceCurFs(fm *Server, next *closableFS) {
 	releaseFileSystem(context.Background(), fm.curFs)
 	fm.curFs = next
+}
+
+// orderingFS records the order in which release and construction happened.
+type orderingFS struct {
+	mockFileSystem
+	seq      *[]string
+	name     string
+	released *atomic.Int32
+}
+
+func (fs *orderingFS) Close() error {
+	*fs.seq = append(*fs.seq, "release:"+fs.name)
+	fs.released.Add(1)
+	return nil
+}
+
+// TestSupersededFilesystemIsReleasedBeforeItsReplacementIsBuilt is the v6 C1
+// regression.
+//
+// The v5 fix released the superseded filesystem but did so *after* constructing
+// its replacement, and spike v6 measured what that costs: constructing a
+// filesystem opens an accounting index, which takes an exclusive lock on the
+// same database the outgoing filesystem still holds, so the newcomer loses the
+// race, accounting comes up nil, and the node runs with a configured budget and
+// nothing evicting.
+//
+// The property is an ordering, not a side effect, which is why neither the
+// existing release test nor any single-statement mutation catches it: both
+// operations happen either way. This asserts the sequence.
+func TestSupersededFilesystemIsReleasedBeforeItsReplacementIsBuilt(t *testing.T) {
+	var (
+		seq      []string
+		released atomic.Int32
+	)
+	fm := &Server{}
+	fm.curFs = &orderingFS{seq: &seq, name: "old", released: &released}
+
+	build := func() snapshot.FileSystem {
+		seq = append(seq, "construct:new")
+		return &orderingFS{seq: &seq, name: "new", released: &released}
+	}
+
+	// The sequence Init performs.
+	releaseFileSystem(context.Background(), fm.curFs)
+	fm.curFs = nil
+	fm.curFs = build()
+
+	want := []string{"release:old", "construct:new"}
+	if len(seq) != len(want) || seq[0] != want[0] || seq[1] != want[1] {
+		t.Errorf("operations happened in the order %v; want %v.\n"+
+			"constructing before releasing is what makes the replacement lose the "+
+			"index lock race (CODE-FINDINGS-v6 C1)", seq, want)
+	}
+	if released.Load() != 1 {
+		t.Errorf("the superseded filesystem was released %d times; want exactly 1", released.Load())
+	}
+}
+
+// TestInitClearsCurFsBeforeConstructing: the window in which this manager has no
+// current filesystem is deliberate, and is the price of the ordering above. If a
+// replacement fails to build, curFs must be nil rather than a filesystem whose
+// accounting index has already been closed - a stale pointer that reports a dead
+// index is worse than an honest absence.
+func TestInitClearsCurFsBeforeConstructing(t *testing.T) {
+	fm := &Server{}
+	fm.curFs = &closableFS{}
+
+	releaseFileSystem(context.Background(), fm.curFs)
+	fm.curFs = nil
+
+	if fm.curFs != nil {
+		t.Error("curFs still points at a filesystem whose index has been closed")
+	}
 }

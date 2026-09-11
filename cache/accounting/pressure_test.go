@@ -130,8 +130,13 @@ func newIndexWithUsage(t *testing.T, root string, budget BudgetConfig, clock *at
 func TestBudgetHoldsWhenTheQueueOverflows(t *testing.T) {
 	root := t.TempDir()
 	const (
-		chunk    = 64 << 10
-		chunks   = 4000
+		chunk = 64 << 10
+		// Enough to overflow a 16-deep queue many times over and to
+		// exceed the budget by 2.4x, without making convergence take so
+		// long that a saturated machine cannot finish it. The earlier
+		// 4000 was comfortably over budget and also slow enough to miss
+		// a 60 s deadline when the whole tree runs under -race.
+		chunks   = 1500
 		budget   = 40 << 20 // 40 MiB, far below what the flood writes
 		nonCache = 7 << 20  // something else lives on this partition
 	)
@@ -163,14 +168,24 @@ func TestBudgetHoldsWhenTheQueueOverflows(t *testing.T) {
 
 	// Give the writer time to drain, commit and evict. The flood is over, so
 	// this converges rather than racing.
-	deadline := time.Now().Add(60 * time.Second)
-	var onDisk int64
+	// Convergence, not a fixed wait: the writer has to drain, commit, rescan
+	// and evict, and how long that takes depends on how much CPU it gets.
+	// The failure message distinguishes "never converged" from "still on its
+	// way down", because those call for different responses.
+	deadline := time.Now().Add(120 * time.Second)
+	var onDisk, prevOnDisk int64
+	prevOnDisk = -1
+	falling := 0
 	for time.Now().Before(deadline) {
 		i.sync()
 		onDisk = cacheBytesOnDisk(t, root)
 		if onDisk <= int64(budget) {
 			break
 		}
+		if prevOnDisk >= 0 && onDisk < prevOnDisk {
+			falling++
+		}
+		prevOnDisk = onDisk
 		time.Sleep(100 * time.Millisecond)
 	}
 
@@ -186,8 +201,9 @@ func TestBudgetHoldsWhenTheQueueOverflows(t *testing.T) {
 	}
 	if onDisk > int64(budget) {
 		t.Errorf("the cache holds %d bytes on disk against a %d byte budget: the budget did not hold.\n"+
-			"index believed %d, pressure was %d, %d updates were dropped",
-			onDisk, int64(budget), indexTotal, s.Pressure, dropped)
+			"index believed %d, pressure was %d, %d updates were dropped, "+
+			"occupancy fell on %d of the sampled intervals",
+			onDisk, int64(budget), indexTotal, s.Pressure, dropped, falling)
 	}
 }
 

@@ -110,8 +110,15 @@ const (
 	publishInterval = time.Second
 
 	defaultFlushInterval = 5 * time.Second
-	defaultQueueSize     = 8192
-	defaultAccessBucket  = time.Minute
+	// Up to two seconds of waiting for an incumbent index to let go. Long
+	// enough to cover a handover that is merely slow, short enough that a
+	// genuinely stuck holder does not delay the filesystem's construction
+	// past the point anyone would wait for it.
+	defaultOpenAttempts   = 5
+	defaultOpenRetryDelay = 500 * time.Millisecond
+
+	defaultQueueSize    = 8192
+	defaultAccessBucket = time.Minute
 
 	defaultHighWatermark   = 0.95
 	defaultLowWatermark    = 0.85
@@ -172,6 +179,14 @@ type Config struct {
 	// by scanning the cache tree at startup.
 	ForceRebuild bool
 
+	// OpenAttempts is how many times to try opening the index when another
+	// process still holds it, and OpenRetryDelay is the wait between tries.
+	// Defaults are 5 and 500ms, i.e. up to two seconds. See
+	// openDBWithRetry for why a retry exists at all when the ordering that
+	// caused the race has been fixed.
+	OpenAttempts   int
+	OpenRetryDelay time.Duration
+
 	// Budget bounds how much the two cache trees together may hold. Its
 	// zero value leaves the cache unbounded, which is accounting-only
 	// behaviour: nothing is ever removed.
@@ -230,6 +245,12 @@ func (c *Config) fillDefaults() {
 	}
 	if c.AccessBucket <= 0 {
 		c.AccessBucket = defaultAccessBucket
+	}
+	if c.OpenAttempts <= 0 {
+		c.OpenAttempts = defaultOpenAttempts
+	}
+	if c.OpenRetryDelay <= 0 {
+		c.OpenRetryDelay = defaultOpenRetryDelay
 	}
 	c.Budget.FillDefaults()
 }
@@ -461,7 +482,8 @@ func New(cfg Config) (*Index, error) {
 	cfg.Root = filepath.Clean(cfg.Root)
 	cfg.fillDefaults()
 
-	db, forcedRebuild, err := openDB(filepath.Join(cfg.Root, DBName))
+	db, forcedRebuild, err := openDBWithRetry(filepath.Join(cfg.Root, DBName),
+		cfg.OpenAttempts, cfg.OpenRetryDelay, onIndexLockRetry)
 	if err != nil {
 		return nil, err
 	}

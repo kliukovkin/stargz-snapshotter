@@ -1,0 +1,3 @@
+
+# `go build ./...` inside this module leaves the binary here.
+/stargz-cache-events

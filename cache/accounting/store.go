@@ -242,6 +242,57 @@ func hostUint64(b []byte) uint64 { return binary.LittleEndian.Uint64(b) }
 // of the process that won it.
 var ErrIndexLocked = errors.New("the accounting index is held by another process")
 
+// OnIndexLockRetry, when set, is called once per retried attempt to open the
+// index. It is a hook rather than a direct metric because the metrics package
+// imports this one, and a retry that succeeds must still be visible: a race
+// that is survived is evidence about a caller, and silently surviving it is how
+// the original defect stayed hidden through a whole fix round.
+var OnIndexLockRetry func()
+
+func onIndexLockRetry(error) {
+	if f := OnIndexLockRetry; f != nil {
+		f()
+	}
+}
+
+// openDBWithRetry is openDB with a bounded wait for an incumbent to let go.
+//
+// Ordering alone is not enough to make a lock race impossible. Spike v6 found
+// the FUSE manager constructing a replacement filesystem - and therefore
+// opening a second index - before releasing the one it was replacing, so the
+// newcomer lost the flock, accounting came up nil, and the node ran with a
+// configured budget and no eviction until the next restart. That ordering is
+// fixed where it belongs, in fusemanager. This exists because the ordering
+// being right in one caller is not the same as the race being impossible: a
+// crashed process whose kernel cleanup has not finished, or any future caller
+// that gets the sequence wrong, produces the same collision, and the difference
+// between waiting two seconds and running unbounded is the node.
+//
+// Each attempt is logged and counted, so a retry that succeeds is still visible
+// rather than silently papering over a caller that should be fixed.
+func openDBWithRetry(path string, attempts int, delay time.Duration, onRetry func(error)) (*bolt.DB, bool, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var (
+		db      *bolt.DB
+		rebuild bool
+		err     error
+	)
+	for n := 1; ; n++ {
+		db, rebuild, err = openDB(path)
+		if !errors.Is(err, ErrIndexLocked) || n >= attempts {
+			return db, rebuild, err
+		}
+		if onRetry != nil {
+			onRetry(err)
+		}
+		log.L.WithError(err).WithField("attempt", n).WithField("of", attempts).
+			Warn("cache accounting: the index is held by another process; retrying")
+		time.Sleep(delay)
+	}
+}
+
 // openDB opens the index database, recreating it if it cannot be opened or
 // read. The boolean result reports whether the database had to be recreated,
 // in which case the caller must rebuild it by scanning the cache tree.

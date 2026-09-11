@@ -163,6 +163,22 @@ const indexLockLostHelp = "Number of times the cache accounting index could not 
 // IncIndexLockLost records that the accounting index was already held.
 func IncIndexLockLost() { indexLockLost.Inc() }
 
+// indexLockRetry counts attempts to open the index that had to be retried
+// because another process still held it. Distinct from indexLockLost, which
+// counts giving up: a retry that succeeded left accounting working, so the two
+// call for different responses and must not share a series.
+var indexLockRetry = prometheus.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "index_lock_retry_total",
+		Help:      "Number of retried attempts to open the cache accounting index because another process held it. Non-zero means index handover is racing, even where it eventually succeeded.",
+	},
+)
+
+// IncIndexLockRetry records one retried attempt at opening the index.
+func IncIndexLockRetry() { indexLockRetry.Inc() }
+
 // IndexLockLostForTest reads the counter back. It exists so that the layer
 // package, which is what decides to increment it, can test that it does.
 func IndexLockLostForTest() float64 {
@@ -411,5 +427,6 @@ func RegisterReadPath() {
 		prometheus.MustRegister(blobFetchErrors)
 		prometheus.MustRegister(cacheWritesSkipped)
 		prometheus.MustRegister(indexLockLost)
+		prometheus.MustRegister(indexLockRetry)
 	})
 }

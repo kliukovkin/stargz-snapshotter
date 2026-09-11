@@ -313,6 +313,7 @@ Once enabled, the following metrics are exported on the metrics endpoint (see `m
 | `stargz_cache_index_dropped_events_total` | counter | updates discarded because the queue was full |
 | `stargz_cache_index_rebuild_in_progress` | gauge | 1 while a load or rebuild scan is running |
 | `stargz_cache_index_lock_lost_total` | counter | times the index could not be opened because another process holds it |
+| `stargz_cache_index_lock_retry_total` | counter | retried attempts at opening the index; non-zero means handover is racing even where it succeeded |
 | `stargz_cache_pinned_chunks` | gauge | chunks held by an in-flight fetch |
 | `stargz_fs_blob_fetch_errors_total{errno}` | counter | failed blob reads, by errno |
 
@@ -338,10 +339,18 @@ Two properties are worth knowing about:
 - **Accounting never blocks the cache, so under load the index under-counts.** Updates go to a bounded queue and are dropped when it is full rather than waited on. A non-zero `stargz_cache_index_dropped_events_total`, or an unclean shutdown, leaves `stargz_cache_bytes_used` below the truth until the next rebuild — on a live 140 GB sweep this reached 12.8 GB, tracking dropped updates at about one chunk each. **Pressure is therefore keyed to filesystem usage, not to the index:** the decision to evict, and the amount to evict, come from `statfs` on the cache partition, reported as `stargz_fs_cache_pressure_bytes`. The index decides *which* chunks go, where being slightly stale costs ranking accuracy rather than the partition. `stargz_fs_cache_occupancy_ratio` is computed from pressure for the same reason.
 
 Only one process may hold the index at a time; it is locked for the life of the
-process that opens it. A second one that finds it held leaves it alone, runs
-without accounting - and therefore without eviction - and counts that on
+process that opens it. Opening it is retried for about two seconds, because a
+handover between a departing filesystem and its replacement can legitimately
+overlap; each retry is counted on `stargz_cache_index_lock_retry_total`. A
+process that still cannot get it leaves it alone, runs without accounting - and
+therefore without eviction - and counts that on
 `stargz_cache_index_lock_lost_total`, which is zero on a healthy node and worth
 alerting on above zero. A held index is never mistaken for a damaged one.
+
+Both counters are worth watching, and they mean different things: retries above
+zero say index handover is racing somewhere and eventually winning, which is a
+bug to find rather than an outage. `lock_lost` above zero says a process gave up,
+and that process is running with a configured budget and nothing enforcing it.
 
 The index lives in `cache-accounting.db` under the snapshotter root. It is rebuilt by scanning the cache tree when it is missing, unusable, or when the set of cache directories it knows about does not match what is on disk - which is also how an existing installation gets an index the first time accounting is enabled. A scan of a large cache takes a while, so it runs in the background: the snapshotter starts normally and reports `stargz_cache_index_rebuild_in_progress` until it finishes. Set `rebuild_on_start = true` to force a scan on every start.
 

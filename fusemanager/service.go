@@ -228,21 +228,39 @@ func (fm *Server) Init(ctx context.Context, req *pb.InitRequest) (*pb.Response, 
 
 	fm.curCRIServer = cc.CRIServer
 
-	fs, err := service.NewFileSystem(ctx, fm.root, &fm.config.Config, opts...)
-	if err != nil {
-		return &pb.Response{}, err
-	}
-	// Init runs again on every snapshotter reconnect, and builds a filesystem
-	// from the config that reconnect carried. The one it replaces has to be
-	// released, or each restart leaves another live accounting index behind:
-	// they contend for the same bolt database, so the new one loses the lock
-	// race and rebuilds from scratch, and they all keep evicting over the same
-	// cache tree. RUN-REPORT-v5 F12/F3.
+	// RELEASE BEFORE CONSTRUCT. The order is the whole of this, and getting
+	// it the other way round is what spike v6 found still broken after the
+	// fix that was supposed to close it.
+	//
+	// Init runs again on every snapshotter reconnect and builds a filesystem
+	// from the config that reconnect carried. Constructing it opens a new
+	// accounting index, which takes an exclusive lock on the same bolt
+	// database the outgoing filesystem still holds. Released afterwards, the
+	// newcomer loses that race every time: openDB times out, accounting comes
+	// up nil, nothing evicts, and the node runs with a configured budget and
+	// no enforcement until something restarts it again. v6 measured it
+	// happening on roughly every other restart.
 	//
 	// Mounts already handed out still reference the old filesystem through
 	// fsMap and keep working: Close releases the accounting index, not the
-	// caches those mounts read from.
+	// caches those mounts read from. So releasing first costs nothing that
+	// was in use, and buys the replacement an uncontended index.
+	//
+	// The cost that is real: if NewFileSystem then fails, this manager is
+	// left with no current filesystem where before it kept the old one. That
+	// is not a regression in substance - the old one's index had already been
+	// closed by the time anyone noticed - but it is now a deliberate choice
+	// rather than an accident of statement order, and the error is returned
+	// to a snapshotter that will retry.
 	releaseFileSystem(ctx, fm.curFs)
+	fm.curFs = nil
+
+	fs, err := service.NewFileSystem(ctx, fm.root, &fm.config.Config, opts...)
+	if err != nil {
+		log.G(ctx).WithError(err).Error("failed to build the replacement filesystem; " +
+			"this manager has no current filesystem until the next Init")
+		return &pb.Response{}, err
+	}
 	fm.curFs = fs
 
 	err = fm.restoreFuseInfo(ctx)
