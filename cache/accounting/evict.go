@@ -89,10 +89,30 @@ func (i *Index) evictIfNeeded() {
 	if !i.cfg.Budget.enabled() || i.rebuilding.Load() {
 		return
 	}
-	if i.usedBytes() <= i.cfg.Budget.HighBytes() {
+	// Pressure, not the index total. See pressure.go for why the difference
+	// is the whole of finding C4.
+	if i.pressureBytes() <= i.cfg.Budget.HighBytes() {
 		return
 	}
 	i.evictTo(i.cfg.Budget.LowBytes(), maxEvictPerCycle)
+
+	// Still over after giving up everything it knows about: the index is
+	// what is wrong, and a rescan is the only way back to an accurate one.
+	if i.needsReconcile() {
+		fs, _ := i.fsCacheBytes()
+		log.L.WithField("filesystem_bytes", fs).
+			WithField("index_bytes", i.usedBytes()).
+			WithField("dropped", i.dropped.Load()).
+			Warn("cache accounting: the filesystem holds materially more than the index " +
+				"accounts for; rescanning the cache tree to regain an accurate index")
+		i.rescan()
+		// The rescan is only half the recovery. Evict again immediately,
+		// with an index that now knows what is there, instead of waiting
+		// for the next flush to notice.
+		if i.pressureBytes() > i.cfg.Budget.HighBytes() {
+			i.evictTo(i.cfg.Budget.LowBytes(), maxEvictPerCycle)
+		}
+	}
 }
 
 // Reclaim asks for cached bytes to be given up now, because a cache write has
@@ -160,7 +180,7 @@ func (i *Index) serveReclaim(req *reclaimReq) {
 	if want < minEmergencyBytes {
 		want = minEmergencyBytes
 	}
-	target := i.usedBytes() - want
+	target := i.pressureBytes() - want
 	if target < 0 {
 		target = 0
 	}
@@ -180,7 +200,9 @@ func (i *Index) serveReclaim(req *reclaimReq) {
 func (i *Index) evictTo(target int64, maxChunks int) int64 {
 	var freed int64
 	for maxChunks > 0 {
-		need := i.usedBytes() - target
+		// The target is in pressure space too, so that "evict down to the
+		// low watermark" means the filesystem gets there, not the index.
+		need := i.pressureBytes() - target
 		if need <= 0 {
 			break
 		}

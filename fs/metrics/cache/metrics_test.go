@@ -144,6 +144,7 @@ func TestCollector(t *testing.T) {
 		Pinned:       1,
 		Rebuilding:   true,
 		Budget:       10240,
+		Pressure:     5120,
 		Policy:       "2q",
 		Evicted: map[accounting.EvictKey]accounting.EvictStats{
 			{Policy: "2q", CacheType: accounting.CacheTypeHTTP}: {Chunks: 5, Bytes: 500},

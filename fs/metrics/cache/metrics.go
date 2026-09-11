@@ -101,7 +101,18 @@ var (
 
 	occupancyDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, fsSubsystem, "cache_occupancy_ratio"),
-		"Accounted cache occupancy as a fraction of the byte budget. Not reported when the cache is unbounded.",
+		"Cache occupancy as a fraction of the byte budget, measured the way eviction measures it. Not reported when the cache is unbounded.",
+		nil, nil)
+
+	// The number the budget is actually enforced against. It is reported
+	// separately from stargz_cache_bytes_used because the two can disagree,
+	// and the disagreement is the interesting part: bytes_used is what the
+	// index has managed to account for, pressure is what the filesystem
+	// says is there. A persistent gap means the accounting queue is
+	// dropping updates faster than they can be committed.
+	pressureDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, fsSubsystem, "cache_pressure_bytes"),
+		"Cache occupancy the byte budget is enforced against: the larger of the index total plus a conservative price for dropped updates, and the filesystem's own measurement.",
 		nil, nil)
 )
 
@@ -262,6 +273,7 @@ func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- evictedBytesDesc
 	ch <- budgetDesc
 	ch <- occupancyDesc
+	ch <- pressureDesc
 }
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
@@ -296,12 +308,19 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	ch <- prometheus.MustNewConstMetric(budgetDesc, prometheus.GaugeValue, float64(s.Budget))
+	ch <- prometheus.MustNewConstMetric(pressureDesc, prometheus.GaugeValue, float64(s.Pressure))
 	if s.Budget > 0 {
 		// An unbounded cache has no ratio to report, and reporting one
 		// anyway - zero, or a division by zero - would make an alert on
 		// it silently wrong on every node that never set a budget.
+		//
+		// The ratio is computed from pressure, not from the index total.
+		// An operator alerting on occupancy wants to know when the cache
+		// is near its budget, and spike v6 found the index reporting
+		// 0.947 while the partition ran out of space. See
+		// CODE-FINDINGS-v6 C4.
 		ch <- prometheus.MustNewConstMetric(occupancyDesc, prometheus.GaugeValue,
-			float64(used)/float64(s.Budget))
+			float64(s.Pressure)/float64(s.Budget))
 	}
 
 	ch <- prometheus.MustNewConstMetric(rebuildsDesc, prometheus.CounterValue, float64(s.Rebuilds))

@@ -176,6 +176,17 @@ type Config struct {
 	// zero value leaves the cache unbounded, which is accounting-only
 	// behaviour: nothing is ever removed.
 	Budget BudgetConfig
+
+	// usage reads the cache partition's occupancy. Unexported because the
+	// only reason to set it is a test that needs a filesystem of a chosen
+	// size without mounting one; production always uses statfs. It is here
+	// rather than assignable on the Index because the writer goroutine
+	// reads it, and New starts that goroutine before it returns.
+	usage usageFunc
+
+	// reconcileInterval overrides the rate limit on reconciliation rescans.
+	// Tests only, for the same reason.
+	reconcileInterval time.Duration
 }
 
 // BudgetConfig bounds the on-disk blob cache.
@@ -319,6 +330,13 @@ type Stats struct {
 	// when the cache is unbounded.
 	Budget int64
 
+	// Pressure is the occupancy the budget is actually enforced against:
+	// the larger of what the index believes (plus a conservative price for
+	// the updates it is known to have dropped) and what the filesystem
+	// reports the cache trees are holding. It can exceed the sum of ByType,
+	// and when it does, the difference is what the index has missed.
+	Pressure int64
+
 	// Policy is the eviction policy in force. It is the effective policy,
 	// which is not always the configured one: see EvictKey.
 	Policy string
@@ -382,6 +400,16 @@ type Index struct {
 
 	pinMu sync.Mutex
 	pins  map[string]int
+
+	// usage reads the cache partition's occupancy. The budget is enforced
+	// against this rather than against the aggregates below, because a
+	// bounded queue with a drop policy cannot be a basis for containment.
+	// See pressure.go.
+	usage              usageFunc
+	nonCacheBytes      atomic.Int64
+	droppedAtReconcile atomic.Int64
+	lastReconcile      time.Time     // writer goroutine only
+	reconcileInterval  time.Duration // zero means the package default
 
 	// policy, effective, pending, evictBuf and evicted belong to the writer
 	// goroutine; see evict.go.
@@ -452,7 +480,12 @@ func New(cfg Config) (*Index, error) {
 		evicted: make(map[EvictKey]EvictStats, len(CacheTypes())),
 		reclaim: make(chan *reclaimReq),
 		now:     func() int64 { return time.Now().Unix() },
+		usage:   cfg.usage,
 	}
+	if i.usage == nil {
+		i.usage = statfsUsage
+	}
+	i.reconcileInterval = cfg.reconcileInterval
 	i.effective = i.policy.Name()
 	// Seed the counters at zero so that the configured policy is visible on
 	// the metrics endpoint from the start. Reading that label back is how an
@@ -701,6 +734,7 @@ func (i *Index) publishNow() {
 		ByType:       make(map[CacheType]TypeStats, len(CacheTypes())),
 		AccessBucket: i.cfg.AccessBucket,
 		Budget:       i.cfg.Budget.Bytes,
+		Pressure:     i.pressureBytes(),
 		Policy:       i.effective,
 		Evicted:      make(map[EvictKey]EvictStats, len(i.evicted)),
 	}

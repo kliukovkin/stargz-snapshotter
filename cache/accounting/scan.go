@@ -58,6 +58,7 @@ func (i *Index) startup(force bool) {
 		}
 	}
 
+	droppedBefore := i.dropped.Load()
 	if !rebuild {
 		err := i.load()
 		if errors.Is(err, errClosed) {
@@ -65,6 +66,7 @@ func (i *Index) startup(force bool) {
 		}
 		if err == nil {
 			i.noteCacheDirs()
+			i.reconcile(droppedBefore)
 			return
 		}
 		log.L.WithError(err).Warn("cache accounting: failed to load index, rebuilding")
@@ -77,6 +79,43 @@ func (i *Index) startup(force bool) {
 		return
 	}
 	i.noteCacheDirs()
+	i.reconcile(droppedBefore)
+}
+
+// rescan rebuilds the index from the cache tree, on the writer goroutine, while
+// the process is running. It exists for one situation: eviction has given up
+// every chunk it knows about and the filesystem still reports the cache over
+// budget, which means the index has missed enough admissions to have lost
+// control of the budget (finding C4).
+//
+// It is expensive - a scan of 1.5 M files took ~13 s on the v6 rig - and it
+// blocks the writer while it runs, so it is rate-limited by needsReconcile and
+// runs only after eviction has already tried and failed. Losing the partition
+// is worse than losing the writer for thirteen seconds.
+func (i *Index) rescan() {
+	i.rebuilding.Store(true)
+	i.publishNow()
+	defer func() {
+		i.rebuilding.Store(false)
+		i.publishNow()
+	}()
+	start := time.Now()
+	droppedBefore := i.dropped.Load()
+	if err := i.rebuild(); err != nil {
+		if !errors.Is(err, errClosed) {
+			log.L.WithError(err).Error("cache accounting: reconciliation rescan failed; " +
+				"the budget is being enforced against the filesystem alone")
+		}
+		// Still record the attempt, so a failing scan cannot be retried
+		// in a tight loop.
+		i.lastReconcile = time.Now()
+		return
+	}
+	i.noteCacheDirs()
+	i.reconcile(droppedBefore)
+	log.L.WithField("duration", time.Since(start)).
+		WithField("index_bytes", i.usedBytes()).
+		Info("cache accounting: reconciliation rescan complete")
 }
 
 var errClosed = errors.New("index is closing")

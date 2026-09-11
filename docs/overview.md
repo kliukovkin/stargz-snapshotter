@@ -335,7 +335,7 @@ is off.
 Two properties are worth knowing about:
 
 - **Recency comes from the index, not from the filesystem.** File atime cannot answer "when was this chunk last read": nodes are commonly mounted `noatime` or `relatime`, and reads served from the in-memory data cache or the fd cache never reach the file at all. `stargz_cache_chunk_age_seconds` therefore measures time since the last access *this index observed*. After a rebuild scan every chunk starts out looking equally recent.
-- **Accounting never blocks the cache.** Updates go to a bounded queue and are dropped when it is full rather than waited on. A non-zero `stargz_cache_index_dropped_events_total`, or an unclean shutdown, leaves the reported occupancy below the truth until the next rebuild.
+- **Accounting never blocks the cache, so under load the index under-counts.** Updates go to a bounded queue and are dropped when it is full rather than waited on. A non-zero `stargz_cache_index_dropped_events_total`, or an unclean shutdown, leaves `stargz_cache_bytes_used` below the truth until the next rebuild — on a live 140 GB sweep this reached 12.8 GB, tracking dropped updates at about one chunk each. **Pressure is therefore keyed to filesystem usage, not to the index:** the decision to evict, and the amount to evict, come from `statfs` on the cache partition, reported as `stargz_fs_cache_pressure_bytes`. The index decides *which* chunks go, where being slightly stale costs ranking accuracy rather than the partition. `stargz_fs_cache_occupancy_ratio` is computed from pressure for the same reason.
 
 Only one process may hold the index at a time; it is locked for the life of the
 process that opens it. A second one that finds it held leaves it alone, runs
@@ -375,6 +375,15 @@ policy = "lru"            # which chunks are given up first
 One budget covers both trees, because they share one partition and it is the
 partition running out that takes a node down.
 
+That last sentence is also why the budget is enforced against the filesystem
+rather than against the index. The index is a bounded queue that drops updates
+instead of blocking a cache write, which is right for reporting and unsafe for
+containment: if eviction trusted a number that drifts, the partition it is
+supposed to protect would fill while occupancy still read comfortably inside the
+budget. Comparing `stargz_fs_cache_pressure_bytes` against
+`stargz_cache_bytes_used` shows how far the index has fallen behind; a
+persistent gap is worth investigating, and is not itself a containment problem.
+
 With accounting enabled, eviction adds:
 
 | metric | type | description |
@@ -382,7 +391,8 @@ With accounting enabled, eviction adds:
 | `stargz_fs_cache_evictions_total{policy,cache_type}` | counter | chunks removed to stay inside the budget |
 | `stargz_fs_cache_evicted_bytes_total{policy,cache_type}` | counter | bytes removed to stay inside the budget |
 | `stargz_fs_cache_budget_bytes` | gauge | the configured budget; 0 means unbounded |
-| `stargz_fs_cache_occupancy_ratio` | gauge | occupancy as a fraction of the budget; not exported when unbounded |
+| `stargz_fs_cache_occupancy_ratio` | gauge | occupancy as a fraction of the budget, measured as eviction measures it; not exported when unbounded |
+| `stargz_fs_cache_pressure_bytes` | gauge | the occupancy the budget is enforced against — the larger of the index total plus a price for dropped updates, and what `statfs` reports |
 
 Alert-rule shapes worth having: `stargz_fs_cache_occupancy_ratio` above 0.9 for
 a sustained period (the budget is too small for what the node is running),
