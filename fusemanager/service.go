@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -165,6 +166,23 @@ func (fm *Server) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusRe
 	}, nil
 }
 
+// releaseFileSystem hands back what a superseded filesystem owns. The interface
+// upstream defines has no Close, so this is an optional capability discovered by
+// assertion; a filesystem that does not implement it is simply dropped, which is
+// the behaviour every implementation had before.
+func releaseFileSystem(ctx context.Context, fs snapshot.FileSystem) {
+	if fs == nil {
+		return
+	}
+	c, ok := fs.(io.Closer)
+	if !ok {
+		return
+	}
+	if err := c.Close(); err != nil {
+		log.G(ctx).WithError(err).Warn("failed to release the superseded filesystem")
+	}
+}
+
 func (fm *Server) Init(ctx context.Context, req *pb.InitRequest) (*pb.Response, error) {
 	fm.lock.Lock()
 	fm.status = FuseManagerWaitInit
@@ -214,6 +232,17 @@ func (fm *Server) Init(ctx context.Context, req *pb.InitRequest) (*pb.Response, 
 	if err != nil {
 		return &pb.Response{}, err
 	}
+	// Init runs again on every snapshotter reconnect, and builds a filesystem
+	// from the config that reconnect carried. The one it replaces has to be
+	// released, or each restart leaves another live accounting index behind:
+	// they contend for the same bolt database, so the new one loses the lock
+	// race and rebuilds from scratch, and they all keep evicting over the same
+	// cache tree. RUN-REPORT-v5 F12/F3.
+	//
+	// Mounts already handed out still reference the old filesystem through
+	// fsMap and keep working: Close releases the accounting index, not the
+	// caches those mounts read from.
+	releaseFileSystem(ctx, fm.curFs)
 	fm.curFs = fs
 
 	err = fm.restoreFuseInfo(ctx)

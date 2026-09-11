@@ -154,10 +154,7 @@ func TestCollector(t *testing.T) {
 	// exactly zero seconds old and the histogram is deterministic.
 	now := time.Unix(100*60, 0)
 
-	c := &collector{
-		stats: func() accounting.Stats { return stats },
-		now:   func() time.Time { return now },
-	}
+	c := newTestCollector(func() accounting.Stats { return stats }, func() time.Time { return now })
 	reg := prometheus.NewPedanticRegistry()
 	if err := reg.Register(c); err != nil {
 		t.Fatalf("failed to register collector: %v", err)
@@ -306,10 +303,7 @@ func TestCollectorWithoutABudget(t *testing.T) {
 		Policy:       "lru",
 		Evicted:      map[accounting.CacheType]accounting.EvictStats{},
 	}
-	c := &collector{
-		stats: func() accounting.Stats { return stats },
-		now:   time.Now,
-	}
+	c := newTestCollector(func() accounting.Stats { return stats }, time.Now)
 	reg := prometheus.NewPedanticRegistry()
 	if err := reg.Register(c); err != nil {
 		t.Fatalf("failed to register collector: %v", err)
@@ -357,5 +351,85 @@ func TestRegisterReadPathExportsTheReadPathCounters(t *testing.T) {
 		} else if v < 1 {
 			t.Errorf("%s: got %v; want at least 1", name, v)
 		}
+	}
+}
+
+// newTestCollector builds a collector bound to one stats function. Production
+// code goes through Register, which rebinds the single registered collector;
+// the tests want an isolated one per registry.
+func newTestCollector(stats func() accounting.Stats, now func() time.Time) *collector {
+	c := &collector{now: now}
+	c.stats.Store(&stats)
+	return c
+}
+
+// TestRegisterRebindsToTheCurrentIndex is the regression test for
+// RUN-REPORT-v5 F12.
+//
+// With [fuse_manager] enabled, the snapshotter re-Inits the manager on every
+// restart and the manager builds a fresh filesystem, and therefore a fresh
+// accounting index, from the config that reconnect carried. Register used to
+// bind the collector to the first index the process ever built and ignore every
+// later one, because the registration was wrapped in a sync.Once and the stats
+// function was captured inside it. The visible symptom on the rig was an
+// eviction counter still labelled with the OLD policy after the operator had
+// changed it, restarted, and seen the unit come back healthy.
+func TestRegisterRebindsToTheCurrentIndex(t *testing.T) {
+	first := accounting.Stats{
+		ByType:  map[accounting.CacheType]accounting.TypeStats{accounting.CacheTypeHTTP: {Bytes: 111}},
+		Budget:  1000,
+		Policy:  "lru",
+		Evicted: map[accounting.CacheType]accounting.EvictStats{accounting.CacheTypeHTTP: {Chunks: 7, Bytes: 70}},
+	}
+	second := accounting.Stats{
+		ByType:  map[accounting.CacheType]accounting.TypeStats{accounting.CacheTypeHTTP: {Bytes: 222}},
+		Budget:  2000,
+		Policy:  "2q",
+		Evicted: map[accounting.CacheType]accounting.EvictStats{accounting.CacheTypeHTTP: {Chunks: 9, Bytes: 90}},
+	}
+
+	// Stand in for the process-wide collector without touching the default
+	// registry, which other tests in this package also use.
+	c := &collector{now: time.Now}
+	reg := prometheus.NewPedanticRegistry()
+	if err := reg.Register(c); err != nil {
+		t.Fatalf("failed to register: %v", err)
+	}
+
+	bind := func(s accounting.Stats) { f := func() accounting.Stats { return s }; c.stats.Store(&f) }
+
+	bind(first)
+	got := gather(t, reg)
+	if v := got[`stargz_fs_cache_evictions_total{cache_type="httpcache",policy="lru"}`]; v != 7 {
+		t.Fatalf("first index: got %v evictions under policy=lru; want 7", v)
+	}
+	if v := got["stargz_fs_cache_budget_bytes"]; v != 1000 {
+		t.Fatalf("first index: budget %v; want 1000", v)
+	}
+
+	// The manager rebuilds the filesystem; a new index takes over.
+	bind(second)
+	got = gather(t, reg)
+	if v, ok := got[`stargz_fs_cache_evictions_total{cache_type="httpcache",policy="2q"}`]; !ok || v != 9 {
+		t.Errorf("after rebind: policy=2q evictions %v (present=%v); want 9", v, ok)
+	}
+	if _, stale := got[`stargz_fs_cache_evictions_total{cache_type="httpcache",policy="lru"}`]; stale {
+		t.Error("after rebind: the superseded index's policy label is still being exported")
+	}
+	if v := got["stargz_fs_cache_budget_bytes"]; v != 2000 {
+		t.Errorf("after rebind: budget %v; want 2000", v)
+	}
+}
+
+// TestRegisterIsIdempotentOnTheDefaultRegistry guards the other half: Register
+// may be called repeatedly in one process (once per manager Init) and must not
+// panic on a duplicate Prometheus registration.
+func TestRegisterIsIdempotentOnTheDefaultRegistry(t *testing.T) {
+	for i := 0; i < 3; i++ {
+		i := i
+		Register(func() accounting.Stats { return accounting.Stats{Policy: "lru", Budget: int64(i)} })
+	}
+	if got := theCollector.statsFunc()().Budget; got != 2 {
+		t.Errorf("the collector reports budget %d; want 2, the last binding", got)
 	}
 }

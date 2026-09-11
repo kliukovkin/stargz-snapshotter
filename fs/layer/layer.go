@@ -292,6 +292,32 @@ func newCache(root string, cacheType string, cfg config.Config, accountant cache
 	)
 }
 
+// Close releases the resources this resolver owns that must not outlive it.
+//
+// Today that is the accounting index, and it matters because a Resolver is not
+// necessarily the only one: with [fuse_manager] enabled the manager builds a
+// fresh filesystem, and therefore a fresh Resolver and index, every time the
+// snapshotter reconnects and re-Inits it. Two live indexes over one cache tree
+// is not a harmless leak - they both hold the bolt database, so the newcomer
+// loses the lock race and discards the index as corrupt (RUN-REPORT-v5 F3), and
+// they both run eviction over the same files. The superseded one has to go.
+//
+// It deliberately does NOT tear down the layer or blob caches: mounts created
+// by this resolver are still being served from them. Only the accounting is
+// handed over.
+func (r *Resolver) Close() error {
+	if r.accountant == nil {
+		return nil
+	}
+	c, ok := r.accountant.(io.Closer)
+	r.accountant = nil
+	if !ok {
+		return nil
+	}
+	log.L.Debug("cache accounting: closing the superseded index")
+	return c.Close()
+}
+
 // Resolve resolves a layer based on the passed layer blob information.
 func (r *Resolver) Resolve(ctx context.Context, hosts source.RegistryHosts, refspec reference.Spec, desc ocispec.Descriptor, esgzOpts ...metadata.Option) (_ Layer, retErr error) {
 	name := refspec.String() + "/" + desc.Digest.String()

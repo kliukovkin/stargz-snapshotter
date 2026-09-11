@@ -21,6 +21,7 @@ package cachemetrics
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -195,9 +196,25 @@ func IncBlobFetchError(err error) {
 // collector exports the accounting index as Prometheus metrics. The index
 // keeps its aggregates up to date as the cache changes, so a scrape reads
 // them rather than walking the cache tree or the index.
+//
+// stats is swappable because the index it reads is not permanent. With
+// [fuse_manager] enabled the snapshotter re-Inits the manager on every restart,
+// and the manager builds a fresh filesystem - and therefore a fresh accounting
+// index - each time. Binding the collector to the first index the process ever
+// built, which is what a plain closure captured under a sync.Once did, made
+// every later index invisible: occupancy, the eviction counters and the policy
+// label all went on reporting the state of an index that had been superseded.
+// See RUN-REPORT-v5 F12.
 type collector struct {
-	stats func() accounting.Stats
+	stats atomic.Pointer[func() accounting.Stats]
 	now   func() time.Time
+}
+
+func (c *collector) statsFunc() func() accounting.Stats {
+	if f := c.stats.Load(); f != nil {
+		return *f
+	}
+	return func() accounting.Stats { return accounting.Stats{} }
 }
 
 func (c *collector) Describe(ch chan<- *prometheus.Desc) {
@@ -215,7 +232,7 @@ func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
-	s := c.stats()
+	s := c.statsFunc()()
 	now := c.now().Unix()
 	bucketSec := int64(s.AccessBucket / time.Second)
 	if bucketSec <= 0 {
@@ -291,14 +308,26 @@ func ageHistogram(access map[int64]int64, now, bucketSec int64) (uint64, float64
 var (
 	registerOnce     sync.Once
 	registerReadOnce sync.Once
+
+	// theCollector is the single registered collector. It is created once,
+	// because Prometheus refuses a duplicate registration, but what it reads
+	// is rebound every time Register is called.
+	theCollector = &collector{now: time.Now}
 )
 
-// Register exposes the cache accounting metrics. stats supplies the current
-// occupancy snapshot. It is called only when cache accounting is enabled, and
-// only once.
+// Register exposes the cache accounting metrics, and rebinds them to stats.
+//
+// It is safe, and expected, to call this more than once in a process: the
+// collector is registered with Prometheus on the first call only (a second
+// registration would panic) but every call repoints it at the index that is
+// current now. Without the rebinding, restarting the snapshotter against a
+// running FUSE manager left the metrics describing a dead index forever -
+// including its policy label, which is the one thing that would have revealed
+// the problem. See RUN-REPORT-v5 F12.
 func Register(stats func() accounting.Stats) {
+	theCollector.stats.Store(&stats)
 	registerOnce.Do(func() {
-		prometheus.MustRegister(&collector{stats: stats, now: time.Now})
+		prometheus.MustRegister(theCollector)
 	})
 }
 

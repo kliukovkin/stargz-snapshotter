@@ -214,6 +214,20 @@ type filesystem struct {
 	entryTimeout          time.Duration
 }
 
+// Close releases what this filesystem owns and what must not outlive it. It is
+// called when the FUSE manager replaces this filesystem with one built from a
+// newer config; see layer.Resolver.Close for why that matters.
+//
+// snapshot.FileSystem does not declare Close, so callers reach it through an
+// io.Closer assertion. That keeps the interface - which is upstream's, and which
+// three other implementations satisfy - unchanged.
+func (fs *filesystem) Close() error {
+	if fs.resolver == nil {
+		return nil
+	}
+	return fs.resolver.Close()
+}
+
 func (fs *filesystem) Mount(ctx context.Context, mountpoint string, labels map[string]string) (retErr error) {
 	// Setting the start time to measure the Mount operation duration.
 	start := time.Now()
