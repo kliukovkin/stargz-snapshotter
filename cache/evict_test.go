@@ -344,8 +344,10 @@ func TestEvictionUnderConcurrentLoad(t *testing.T) {
 	}
 	s := index.Stats()
 	var evicted, used int64
+	for _, e := range s.Evicted {
+		evicted += e.Chunks
+	}
 	for _, ct := range accounting.CacheTypes() {
-		evicted += s.Evicted[ct].Chunks
 		used += s.ByType[ct].Bytes
 	}
 	if evicted == 0 {

@@ -319,12 +319,30 @@ type Stats struct {
 	// when the cache is unbounded.
 	Budget int64
 
-	// Policy is the name of the eviction policy in force.
+	// Policy is the eviction policy in force. It is the effective policy,
+	// which is not always the configured one: see EvictKey.
 	Policy string
 
-	// Evicted is what eviction has removed since this process started,
-	// per cache type.
-	Evicted map[CacheType]EvictStats
+	// Evicted is what eviction has removed since this process started, by
+	// the policy that chose the chunks and the cache they came from.
+	Evicted map[EvictKey]EvictStats
+}
+
+// EvictKey identifies one eviction counter.
+//
+// Policy is the policy that actually ranked those victims, which can differ
+// from the configured name while the index has nothing for a scan-resistant
+// policy to work with: a rebuild scan gives every chunk a fresh addedAt and no
+// first-hit time, so 2q orders by last access alone and evicts exactly what lru
+// would. That window is reported as "2q-unpromoted" rather than as "2q".
+//
+// Keeping the policy in the key, rather than relabelling one running total, is
+// what makes the distinction usable: each name carries its own monotonic
+// counter, so a label that changes mid-process does not look like a counter
+// reset to anything computing a rate over it.
+type EvictKey struct {
+	Policy    string
+	CacheType CacheType
 }
 
 // EvictStats counts what eviction has removed from one cache type.
@@ -365,12 +383,16 @@ type Index struct {
 	pinMu sync.Mutex
 	pins  map[string]int
 
-	// policy, pending, evictBuf and evicted belong to the writer
+	// policy, effective, pending, evictBuf and evicted belong to the writer
 	// goroutine; see evict.go.
-	policy   Policy
-	pending  []Entry
-	evictBuf []Entry
-	evicted  [numCacheTypes]EvictStats
+	policy Policy
+	// effective is the name the last eviction cycle actually ranked by. It
+	// starts as the configured name, which is what an index that has not
+	// evicted yet should report.
+	effective string
+	pending   []Entry
+	evictBuf  []Entry
+	evicted   map[EvictKey]EvictStats
 
 	// reclaim carries emergency eviction requests. It is deliberately not
 	// the update queue: a cache write failing for want of space is exactly
@@ -427,8 +449,17 @@ func New(cfg Config) (*Index, error) {
 		done:    make(chan struct{}),
 		pins:    make(map[string]int),
 		policy:  policyByName(cfg.Budget.Policy, cfg.Budget),
+		evicted: make(map[EvictKey]EvictStats, len(CacheTypes())),
 		reclaim: make(chan *reclaimReq),
 		now:     func() int64 { return time.Now().Unix() },
+	}
+	i.effective = i.policy.Name()
+	// Seed the counters at zero so that the configured policy is visible on
+	// the metrics endpoint from the start. Reading that label back is how an
+	// operator confirms the configuration actually reached the process that
+	// evicts - the question spike v5 could not answer on a live node.
+	for _, t := range CacheTypes() {
+		i.evicted[EvictKey{Policy: i.effective, CacheType: t}] = EvictStats{}
 	}
 	for t := range i.agg {
 		i.agg[t].byTime = make(map[int64]int64)
@@ -670,8 +701,11 @@ func (i *Index) publishNow() {
 		ByType:       make(map[CacheType]TypeStats, len(CacheTypes())),
 		AccessBucket: i.cfg.AccessBucket,
 		Budget:       i.cfg.Budget.Bytes,
-		Policy:       i.policy.Name(),
-		Evicted:      make(map[CacheType]EvictStats, len(CacheTypes())),
+		Policy:       i.effective,
+		Evicted:      make(map[EvictKey]EvictStats, len(i.evicted)),
+	}
+	for k, v := range i.evicted {
+		s.Evicted[k] = v
 	}
 	for _, t := range CacheTypes() {
 		a := &i.agg[t]
@@ -680,7 +714,6 @@ func (i *Index) publishNow() {
 			buckets[k] = v
 		}
 		s.ByType[t] = TypeStats{Bytes: a.bytes, Count: a.count, AgeBuckets: buckets}
-		s.Evicted[t] = i.evicted[t]
 	}
 	i.statsMu.Lock()
 	i.stats = s

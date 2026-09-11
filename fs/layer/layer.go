@@ -25,6 +25,7 @@ package layer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -232,6 +233,20 @@ func newAccountant(root string, cfg config.Config) cache.Accountant {
 			PromotionWindow: time.Duration(budget.PromotionWindowSec) * time.Second,
 		},
 	})
+	if errors.Is(err, accounting.ErrIndexLocked) {
+		// Another process holds the index. Its database is healthy and
+		// in use, so it is left alone; this process runs without
+		// accounting rather than taking the index away from whoever is
+		// writing to it. With a budget configured that also means this
+		// process evicts nothing, which is why it is a warning with a
+		// counter behind it and not a debug line.
+		log.L.WithError(err).Warn("cache accounting: another process holds the index; " +
+			"this process will not account for or evict cached chunks")
+		if !cfg.NoPrometheus {
+			cachemetrics.IncIndexLockLost()
+		}
+		return nil
+	}
 	if err != nil {
 		log.L.WithError(err).Error("failed to enable cache accounting; cache occupancy will not be reported")
 		return nil

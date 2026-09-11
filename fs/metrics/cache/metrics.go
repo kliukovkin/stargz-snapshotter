@@ -27,6 +27,7 @@ import (
 
 	"github.com/containerd/stargz-snapshotter/cache/accounting"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
 
 const (
@@ -128,6 +129,38 @@ var cacheWritesSkipped = prometheus.NewCounterVec(
 	},
 	[]string{"reason"},
 )
+
+// indexLockLost counts the times this process found the accounting index held
+// by another one and gave up on it.
+//
+// It is a counter rather than a log line alone because of what it implies: the
+// process that lost the race is running without accounting, so every other
+// metric in this package is silent for it, and the loudest possible signal is a
+// series that only exists when something is wrong. Spike v5 (F3) saw the race
+// twice without either occurrence being visible anywhere.
+var indexLockLost = prometheus.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "index_lock_lost_total",
+		Help:      indexLockLostHelp,
+	},
+)
+
+const indexLockLostHelp = "Number of times the cache accounting index could not be opened because another process holds it. Non-zero means this process is running without accounting or eviction."
+
+// IncIndexLockLost records that the accounting index was already held.
+func IncIndexLockLost() { indexLockLost.Inc() }
+
+// IndexLockLostForTest reads the counter back. It exists so that the layer
+// package, which is what decides to increment it, can test that it does.
+func IndexLockLostForTest() float64 {
+	var m dto.Metric
+	if err := indexLockLost.Write(&m); err != nil {
+		return -1
+	}
+	return m.GetCounter().GetValue()
+}
 
 // SkipReason classifies why a chunk could not be cached. The label set is
 // fixed so that a storm of failures cannot blow up metric cardinality.
@@ -249,9 +282,17 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		count, sum, buckets := ageHistogram(ts.AgeBuckets, now, bucketSec)
 		ch <- prometheus.MustNewConstHistogram(chunkAgeDesc, count, sum, buckets, label)
 
-		ev := s.Evicted[t]
-		ch <- prometheus.MustNewConstMetric(evictionsDesc, prometheus.CounterValue, float64(ev.Chunks), s.Policy, label)
-		ch <- prometheus.MustNewConstMetric(evictedBytesDesc, prometheus.CounterValue, float64(ev.Bytes), s.Policy, label)
+	}
+
+	// One counter per policy that has actually ranked victims, not one
+	// running total wearing whichever label is current. The effective policy
+	// can change under a process - a rebuilt index leaves 2q nothing to
+	// protect, and it ranks as lru until something is read twice - and
+	// relabelling a cumulative counter in place reads as a reset to anything
+	// computing a rate over it.
+	for k, ev := range s.Evicted {
+		ch <- prometheus.MustNewConstMetric(evictionsDesc, prometheus.CounterValue, float64(ev.Chunks), k.Policy, k.CacheType.String())
+		ch <- prometheus.MustNewConstMetric(evictedBytesDesc, prometheus.CounterValue, float64(ev.Bytes), k.Policy, k.CacheType.String())
 	}
 
 	ch <- prometheus.MustNewConstMetric(budgetDesc, prometheus.GaugeValue, float64(s.Budget))
@@ -331,17 +372,25 @@ func Register(stats func() accounting.Stats) {
 	})
 }
 
-// RegisterReadPath exposes the two counters that describe how the read path is
-// faring, and is registered whether or not cache accounting is enabled.
+// RegisterReadPath exposes the counters that have to exist even when the
+// accounting index does not, and is registered whether or not cache accounting
+// is enabled.
 //
-// They belong here rather than behind the accounting switch because they are
-// what makes a degraded node distinguishable from a healthy one: an out-of-
-// space condition on the cache volume is otherwise indistinguishable from a
-// registry problem to anything watching the snapshotter, and a node that has
-// quietly stopped caching looks exactly like a node with a cold cache.
+// The two read-path counters belong here rather than behind the accounting
+// switch because they are what makes a degraded node distinguishable from a
+// healthy one: an out-of-space condition on the cache volume is otherwise
+// indistinguishable from a registry problem to anything watching the
+// snapshotter, and a node that has quietly stopped caching looks exactly like a
+// node with a cold cache.
+//
+// indexLockLost is registered alongside them for the same reason turned around:
+// it is reported precisely when the index failed to open, so registering it with
+// the collector - which only happens on success - would be registering it in the
+// one case where it has nothing to say.
 func RegisterReadPath() {
 	registerReadOnce.Do(func() {
 		prometheus.MustRegister(blobFetchErrors)
 		prometheus.MustRegister(cacheWritesSkipped)
+		prometheus.MustRegister(indexLockLost)
 	})
 }

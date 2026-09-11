@@ -222,8 +222,33 @@ func (i *Index) refill(need int64) bool {
 		log.L.WithError(err).Warn("cache accounting: failed to select eviction candidates")
 		return false
 	}
+	i.noteEffectivePolicy(cycle)
 	i.pending = cycle.Select(cand, need)
 	return len(i.pending) > 0
+}
+
+// effectiveNamer is a Cycle that has just ranked the whole index and knows that
+// what it did is not what its policy is called. Only 2q implements it, and only
+// because a rebuilt index leaves it nothing to be scan-resistant with.
+type effectiveNamer interface {
+	effectiveName() string
+}
+
+// noteEffectivePolicy records what the cycle that has just run actually ranked
+// by, which is what the eviction counters are labelled with and what Stats
+// reports as the policy. It runs after scanCandidates, because that is what
+// shows the cycle every entry in the index.
+func (i *Index) noteEffectivePolicy(cycle Cycle) {
+	name := i.policy.Name()
+	if e, ok := cycle.(effectiveNamer); ok {
+		name = e.effectiveName()
+	}
+	if name == i.effective {
+		return
+	}
+	log.L.WithField("configured", i.policy.Name()).WithField("effective", name).
+		Info("cache accounting: the effective eviction policy changed")
+	i.effective = name
 }
 
 // pinnedSet copies the pins so that a scan of millions of index entries does
@@ -430,9 +455,10 @@ func (i *Index) removeChunks(victims []Entry) int64 {
 				return err
 			}
 			deltas = append(deltas, aggDelta{r.cacheType, r.size, i.bucketOf(r.at), -1})
-			i.evicted[r.cacheType] = EvictStats{
-				Chunks: i.evicted[r.cacheType].Chunks + 1,
-				Bytes:  i.evicted[r.cacheType].Bytes + r.size,
+			k := EvictKey{Policy: i.effective, CacheType: r.cacheType}
+			i.evicted[k] = EvictStats{
+				Chunks: i.evicted[k].Chunks + 1,
+				Bytes:  i.evicted[k].Bytes + r.size,
 			}
 			freed += r.size
 			count++
@@ -450,7 +476,7 @@ func (i *Index) removeChunks(victims []Entry) int64 {
 		i.addAgg(d.cacheType, d.size, d.bucket, d.delta)
 	}
 	log.L.WithField("chunks", count).WithField("bytes", freed).
-		WithField("policy", i.policy.Name()).Debug("cache accounting: evicted cached chunks")
+		WithField("policy", i.effective).Debug("cache accounting: evicted cached chunks")
 	return freed
 }
 

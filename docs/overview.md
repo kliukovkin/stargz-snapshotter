@@ -312,6 +312,7 @@ Once enabled, the following metrics are exported on the metrics endpoint (see `m
 | `stargz_cache_index_rebuilds_total` | counter | rebuild scans performed |
 | `stargz_cache_index_dropped_events_total` | counter | updates discarded because the queue was full |
 | `stargz_cache_index_rebuild_in_progress` | gauge | 1 while a load or rebuild scan is running |
+| `stargz_cache_index_lock_lost_total` | counter | times the index could not be opened because another process holds it |
 | `stargz_cache_pinned_chunks` | gauge | chunks held by an in-flight fetch |
 | `stargz_fs_blob_fetch_errors_total{errno}` | counter | failed blob reads, by errno |
 
@@ -335,6 +336,12 @@ Two properties are worth knowing about:
 
 - **Recency comes from the index, not from the filesystem.** File atime cannot answer "when was this chunk last read": nodes are commonly mounted `noatime` or `relatime`, and reads served from the in-memory data cache or the fd cache never reach the file at all. `stargz_cache_chunk_age_seconds` therefore measures time since the last access *this index observed*. After a rebuild scan every chunk starts out looking equally recent.
 - **Accounting never blocks the cache.** Updates go to a bounded queue and are dropped when it is full rather than waited on. A non-zero `stargz_cache_index_dropped_events_total`, or an unclean shutdown, leaves the reported occupancy below the truth until the next rebuild.
+
+Only one process may hold the index at a time; it is locked for the life of the
+process that opens it. A second one that finds it held leaves it alone, runs
+without accounting - and therefore without eviction - and counts that on
+`stargz_cache_index_lock_lost_total`, which is zero on a healthy node and worth
+alerting on above zero. A held index is never mistaken for a damaged one.
 
 The index lives in `cache-accounting.db` under the snapshotter root. It is rebuilt by scanning the cache tree when it is missing, unusable, or when the set of cache directories it knows about does not match what is on disk - which is also how an existing installation gets an index the first time accounting is enabled. A scan of a large cache takes a while, so it runs in the background: the snapshotter starts normally and reports `stargz_cache_index_rebuild_in_progress` until it finishes. Set `rebuild_on_start = true` to force a scan on every start.
 
@@ -390,6 +397,14 @@ reads are being served uncached), and `rate(stargz_fs_blob_fetch_errors_total[5m
 | `lru` (default) | the globally least recently read chunk |
 | `2q` | chunks that have not been read again since they were cached, least recently read first, before anything that has |
 | `proportional` | the excess of the layers holding more than their fair share of the budget, least recently read first within each |
+
+The `policy` label on the eviction counters is the policy that actually ranked
+those victims, which is not always the configured name. A rebuild scan gives
+every chunk a fresh added-at time and no first-hit time, and in that state `2q`
+has nothing to protect: its ranking *is* lru's, entry for entry. That window is
+counted under `policy="2q-unpromoted"` rather than under `policy="2q"`, so the
+label never claims scan resistance the index cannot currently provide. Each name
+carries its own counter, so the switch is not a reset.
 
 `2q` is the scan-resistant one. A sequential pass over a large image writes
 each chunk and reads it once, so those chunks are never promoted and the pass

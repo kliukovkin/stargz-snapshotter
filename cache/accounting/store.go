@@ -230,9 +230,24 @@ func checkDBFile(path string) error {
 func hostUint32(b []byte) uint32 { return binary.LittleEndian.Uint32(b) }
 func hostUint64(b []byte) uint64 { return binary.LittleEndian.Uint64(b) }
 
+// ErrIndexLocked reports that another process holds the index database. It is
+// the one open failure that must not be treated as corruption: the file is
+// healthy and in use, and the loser of the race has no business renaming it.
+//
+// Spike v5 (F3) saw this happen twice - once during V3's restarts and once
+// during setup - because openDB classified every open failure the same way. The
+// cost is not tidiness: a rebuild scan gives every chunk a fresh addedAt and no
+// firstHitAt at all, which is exactly the state in which 2q ranks victims
+// identically to lru. A lost lock race silently downgraded the eviction policy
+// of the process that won it.
+var ErrIndexLocked = errors.New("the accounting index is held by another process")
+
 // openDB opens the index database, recreating it if it cannot be opened or
 // read. The boolean result reports whether the database had to be recreated,
 // in which case the caller must rebuild it by scanning the cache tree.
+//
+// An index another process holds open is reported as ErrIndexLocked and left
+// exactly as it is.
 func openDB(path string) (*bolt.DB, bool, error) {
 	err := checkDBFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -246,6 +261,11 @@ func openDB(path string) (*bolt.DB, bool, error) {
 	var db *bolt.DB
 	if err == nil {
 		db, err = bolt.Open(path, 0600, &bolt.Options{Timeout: 3 * time.Second})
+		if errors.Is(err, bolt.ErrTimeout) {
+			// flock is held by someone else. The file is fine; we are
+			// simply not the process that gets to use it.
+			return nil, false, fmt.Errorf("%w: %q", ErrIndexLocked, path)
+		}
 	}
 	if err == nil {
 		// bolt.Open validates the meta pages but not the buckets, so

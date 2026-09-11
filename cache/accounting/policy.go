@@ -208,28 +208,52 @@ func (p twoQueuePolicy) Start(t Totals) Cycle {
 	if w <= 0 {
 		w = int64(defaultPromotionWindow / time.Second)
 	}
-	return twoQueueCycle{window: w}
+	return &twoQueueCycle{window: w}
 }
 
 type twoQueueCycle struct {
 	window int64 // seconds
+
+	// sawProtected records whether anything in the index earned protection.
+	// Until something does, this policy's ranking is not merely similar to
+	// lru's - Order returns e.At for every entry, so it is the same
+	// function, and the two evict exactly the same chunks.
+	sawProtected bool
 }
 
 // protected reports whether a chunk has earned its place: it was read again,
 // and soon enough after being cached to be evidence of a working set rather
 // than of a second pass over a large image.
-func (c twoQueueCycle) protected(e Entry) bool {
+func (c *twoQueueCycle) protected(e Entry) bool {
 	return e.FirstHitAt != 0 && e.FirstHitAt-e.AddedAt <= c.window
 }
 
-func (c twoQueueCycle) Order(e Entry) int64 {
+func (c *twoQueueCycle) Order(e Entry) int64 {
 	if c.protected(e) {
+		c.sawProtected = true
 		return e.At + protectedBias
 	}
 	return e.At
 }
 
-func (c twoQueueCycle) Select(cand []Entry, need int64) []Entry { return takeInOrder(cand, need) }
+func (c *twoQueueCycle) Select(cand []Entry, need int64) []Entry { return takeInOrder(cand, need) }
+
+// effectiveName satisfies the engine's optional check for a policy that is not
+// doing what its name says.
+//
+// A freshly rebuilt index has no promotion history - the scan cannot invent
+// one - so 2q starts out ranking by last access alone, which is lru. Reporting
+// "2q" through that window would put the honest label on the dishonest state,
+// and the eviction counters would attribute to a scan-resistant policy work
+// that was done without any scan resistance. The name keeps the configured
+// policy in it, so a reader can tell this apart from a configuration that was
+// never applied.
+func (c *twoQueueCycle) effectiveName() string {
+	if c.sawProtected {
+		return "2q"
+	}
+	return "2q-unpromoted"
+}
 
 // proportionalPolicy gives every layer a share of the budget and takes the
 // excess back, least recently used first, from the layers that are over

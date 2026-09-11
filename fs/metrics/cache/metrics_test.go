@@ -145,9 +145,9 @@ func TestCollector(t *testing.T) {
 		Rebuilding:   true,
 		Budget:       10240,
 		Policy:       "2q",
-		Evicted: map[accounting.CacheType]accounting.EvictStats{
-			accounting.CacheTypeHTTP: {Chunks: 5, Bytes: 500},
-			accounting.CacheTypeFS:   {Chunks: 2, Bytes: 200},
+		Evicted: map[accounting.EvictKey]accounting.EvictStats{
+			{Policy: "2q", CacheType: accounting.CacheTypeHTTP}: {Chunks: 5, Bytes: 500},
+			{Policy: "2q", CacheType: accounting.CacheTypeFS}:   {Chunks: 2, Bytes: 200},
 		},
 	}
 	// Pin "now" to the top of the last access bucket, so every chunk is
@@ -301,7 +301,12 @@ func TestCollectorWithoutABudget(t *testing.T) {
 		},
 		AccessBucket: time.Minute,
 		Policy:       "lru",
-		Evicted:      map[accounting.CacheType]accounting.EvictStats{},
+		// As a real index reports it before anything has been evicted:
+		// the counters exist at zero so that the policy label is
+		// readable on a healthy node.
+		Evicted: map[accounting.EvictKey]accounting.EvictStats{
+			{Policy: "lru", CacheType: accounting.CacheTypeHTTP}: {},
+		},
 	}
 	c := newTestCollector(func() accounting.Stats { return stats }, time.Now)
 	reg := prometheus.NewPedanticRegistry()
@@ -379,13 +384,13 @@ func TestRegisterRebindsToTheCurrentIndex(t *testing.T) {
 		ByType:  map[accounting.CacheType]accounting.TypeStats{accounting.CacheTypeHTTP: {Bytes: 111}},
 		Budget:  1000,
 		Policy:  "lru",
-		Evicted: map[accounting.CacheType]accounting.EvictStats{accounting.CacheTypeHTTP: {Chunks: 7, Bytes: 70}},
+		Evicted: map[accounting.EvictKey]accounting.EvictStats{{Policy: "lru", CacheType: accounting.CacheTypeHTTP}: {Chunks: 7, Bytes: 70}},
 	}
 	second := accounting.Stats{
 		ByType:  map[accounting.CacheType]accounting.TypeStats{accounting.CacheTypeHTTP: {Bytes: 222}},
 		Budget:  2000,
 		Policy:  "2q",
-		Evicted: map[accounting.CacheType]accounting.EvictStats{accounting.CacheTypeHTTP: {Chunks: 9, Bytes: 90}},
+		Evicted: map[accounting.EvictKey]accounting.EvictStats{{Policy: "2q", CacheType: accounting.CacheTypeHTTP}: {Chunks: 9, Bytes: 90}},
 	}
 
 	// Stand in for the process-wide collector without touching the default
@@ -431,5 +436,103 @@ func TestRegisterIsIdempotentOnTheDefaultRegistry(t *testing.T) {
 	}
 	if got := theCollector.statsFunc()().Budget; got != 2 {
 		t.Errorf("the collector reports budget %d; want 2, the last binding", got)
+	}
+}
+
+// TestIndexLockLostIsExportedAtZero is the F3 regression on the metrics side.
+// The counter is reported precisely when there is no accounting index, so every
+// other series in this package is silent in exactly the case it describes. A
+// CounterVec would have exported nothing at all until the first occurrence,
+// which is the opposite of what an alert rule needs; a plain counter reads zero
+// on a healthy node and is therefore a series you can write a rule against.
+func TestIndexLockLostIsExportedAtZero(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	c := prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace, Subsystem: subsystem,
+		Name: "index_lock_lost_total", Help: indexLockLostHelp,
+	})
+	if err := reg.Register(c); err != nil {
+		t.Fatalf("failed to register: %v", err)
+	}
+
+	got := gather(t, reg)
+	if v, ok := got["stargz_cache_index_lock_lost_total"]; !ok {
+		t.Fatal("stargz_cache_index_lock_lost_total was not exported on a healthy node")
+	} else if v != 0 {
+		t.Errorf("stargz_cache_index_lock_lost_total: got %v; want 0", v)
+	}
+
+	c.Inc()
+	if v := gather(t, reg)["stargz_cache_index_lock_lost_total"]; v != 1 {
+		t.Errorf("after one lost race: got %v; want 1", v)
+	}
+}
+
+// TestIncIndexLockLostReachesTheRegisteredCounter checks the wiring the layer
+// package actually calls, rather than only the shape of the counter.
+func TestIncIndexLockLostReachesTheRegisteredCounter(t *testing.T) {
+	before := counterValue(t, indexLockLost)
+	IncIndexLockLost()
+	if after := counterValue(t, indexLockLost); after != before+1 {
+		t.Errorf("IncIndexLockLost moved the counter from %v to %v; want +1", before, after)
+	}
+}
+
+// TestRegisterReadPathExportsTheIndexLockCounter goes through the function the
+// snapshotter actually calls, onto the registry it actually serves. A counter
+// that is incremented but never registered is a metric that does not exist, and
+// this one describes the case where nothing else in this package reports at all.
+func TestRegisterReadPathExportsTheIndexLockCounter(t *testing.T) {
+	RegisterReadPath()
+
+	got := gather(t, prometheus.DefaultGatherer)
+	if _, ok := got["stargz_cache_index_lock_lost_total"]; !ok {
+		t.Error("RegisterReadPath did not expose stargz_cache_index_lock_lost_total")
+	}
+}
+
+func counterValue(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := c.Write(&m); err != nil {
+		t.Fatalf("failed to read the counter: %v", err)
+	}
+	return m.GetCounter().GetValue()
+}
+
+// TestEvictionCountersAreReportedPerEffectivePolicy. The effective policy can
+// change under a running process - a rebuilt index leaves 2q nothing to protect,
+// so it ranks as lru until something is read twice - and each name has to carry
+// its own cumulative counter. One running total wearing whichever label is
+// current would look like a reset to anything computing a rate over it.
+func TestEvictionCountersAreReportedPerEffectivePolicy(t *testing.T) {
+	stats := accounting.Stats{
+		ByType:       map[accounting.CacheType]accounting.TypeStats{accounting.CacheTypeHTTP: {Bytes: 4096, Count: 2}},
+		AccessBucket: time.Minute,
+		Budget:       10240,
+		Policy:       "2q",
+		Evicted: map[accounting.EvictKey]accounting.EvictStats{
+			{Policy: "2q-unpromoted", CacheType: accounting.CacheTypeHTTP}: {Chunks: 11, Bytes: 1100},
+			{Policy: "2q", CacheType: accounting.CacheTypeHTTP}:            {Chunks: 4, Bytes: 400},
+		},
+	}
+	c := newTestCollector(func() accounting.Stats { return stats }, time.Now)
+	reg := prometheus.NewPedanticRegistry()
+	if err := reg.Register(c); err != nil {
+		t.Fatalf("failed to register collector: %v", err)
+	}
+	got := gather(t, reg)
+
+	for name, want := range map[string]float64{
+		`stargz_fs_cache_evictions_total{cache_type="httpcache",policy="2q-unpromoted"}`:     11,
+		`stargz_fs_cache_evicted_bytes_total{cache_type="httpcache",policy="2q-unpromoted"}`: 1100,
+		`stargz_fs_cache_evictions_total{cache_type="httpcache",policy="2q"}`:                4,
+		`stargz_fs_cache_evicted_bytes_total{cache_type="httpcache",policy="2q"}`:            400,
+	} {
+		if v, ok := got[name]; !ok {
+			t.Errorf("%s was not exported", name)
+		} else if v != want {
+			t.Errorf("%s: got %v; want %v", name, v, want)
+		}
 	}
 }

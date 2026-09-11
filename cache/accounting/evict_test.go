@@ -85,8 +85,8 @@ func usedBytesOf(s Stats) int64 {
 
 func evictedChunks(s Stats) int64 {
 	var n int64
-	for _, t := range CacheTypes() {
-		n += s.Evicted[t].Chunks
+	for _, e := range s.Evicted {
+		n += e.Chunks
 	}
 	return n
 }
