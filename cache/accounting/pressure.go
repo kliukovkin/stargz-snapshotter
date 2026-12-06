@@ -218,9 +218,22 @@ func (i *Index) reconcileEvery() time.Duration {
 	return reconcileInterval
 }
 
-// needsReconcile reports whether eviction has run out of chunks it knows about
-// while the filesystem still says the cache is over budget. That combination
-// means the index, not the cache, is what is wrong, and only a rescan fixes it.
+// needsReconcile reports whether the filesystem holds materially more than the
+// index accounts for while the filesystem reading is what eviction is being
+// driven by. That combination means the index or the non-cache baseline, not
+// the cache, is what is wrong, and only a rescan fixes it.
+//
+// The filesystem reading is compared with the low watermark, not the high one.
+// This is called after an eviction cycle, and a cycle that is allowed to free
+// maxEvictPerCycle chunks routinely leaves the reading just under the high
+// watermark. Requiring it to still be above high meant that a stale baseline
+// which eviction could absorb inside one rate-limit window was never
+// corrected: campaign VIII wrote 8 GB of non-cache data to the cache partition
+// 7 s after a reconciliation, eviction gave up 8 GB of cache to cover it, the
+// reading fell under high, and the cache then sat 8 GB below its watermarks for
+// the remaining 480 s of the read. Eviction never takes the reading below the
+// low watermark, so comparing against low keeps the rescan reachable for as
+// long as the excess is being paid for in cache.
 func (i *Index) needsReconcile() bool {
 	if i.usage == nil || i.rebuilding.Load() {
 		return false
@@ -239,6 +252,6 @@ func (i *Index) needsReconcile() bool {
 	// to matter: a gap smaller than the hysteresis band is noise, and block
 	// rounding alone accounts for a few percent.
 	gap := fs - i.usedBytes()
-	return fs > i.cfg.Budget.HighBytes() &&
+	return fs > i.cfg.Budget.LowBytes() &&
 		gap > (i.cfg.Budget.HighBytes()-i.cfg.Budget.LowBytes())
 }

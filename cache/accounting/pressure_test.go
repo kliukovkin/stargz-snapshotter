@@ -292,3 +292,65 @@ func TestReconcileMeasuresNonCacheOccupancy(t *testing.T) {
 			"non-cache data is being charged to the budget", fs, onDisk)
 	}
 }
+
+// TestReconcileIsReachableAfterEvictionAbsorbsAStaleBaseline is the campaign
+// VIII regression.
+//
+// Non-cache data written to the cache partition while the index is lossy is
+// charged to the cache. If eviction can cover the charge before the rescan rate
+// limit expires, the filesystem reading ends up between the watermarks: under
+// high, because eviction has just run, and far above the index total, because
+// the excess is not cache. On the parent commit needsReconcile required the
+// reading to be above the high watermark, so in that state it returned false
+// for ever and the cache stayed short by the size of the charge.
+func TestReconcileIsReachableAfterEvictionAbsorbsAStaleBaseline(t *testing.T) {
+	root := t.TempDir()
+	var clock atomic.Int64
+	var used atomic.Int64
+	budget := BudgetConfig{Bytes: 1 << 30, Policy: "lru"}
+	i := newIndexWithUsage(t, root, budget, &clock,
+		func(string) (int64, int64, error) { return used.Load(), 1 << 40, nil })
+
+	addChunks(t, i, root, "eee", 4, 1<<20)
+	i.sync()
+	i.reconcileInterval = 50 * time.Millisecond
+	high, low := i.cfg.Budget.HighBytes(), i.cfg.Budget.LowBytes()
+	band := high - low
+
+	// The index agrees with the tree and the baseline is fresh.
+	used.Store(i.usedBytes())
+	i.reconcile(i.dropped.Load())
+	// One update is then lost, and a neighbour writes more than the band.
+	i.dropped.Add(1)
+	between := low + band/2
+	used.Store(between)
+
+	if i.needsReconcile() {
+		t.Fatal("a rescan was allowed inside the rate limit")
+	}
+	time.Sleep(2 * i.reconcileInterval)
+	if !i.needsReconcile() {
+		t.Fatalf("filesystem reading %d sits between the watermarks (%d, %d) and exceeds the "+
+			"index total %d by more than the band %d, but no rescan is considered: "+
+			"a charge that eviction absorbed would never be corrected",
+			between, low, high, i.usedBytes(), band)
+	}
+
+	// Below the low watermark eviction is not being driven by the reading,
+	// so there is nothing for a rescan to give back.
+	used.Store(low - 1)
+	if i.needsReconcile() {
+		t.Error("a rescan is considered although the filesystem reading is below the low watermark")
+	}
+	// A gap inside the band is noise.
+	used.Store(i.usedBytes() + band/2)
+	if i.needsReconcile() {
+		t.Error("a rescan is considered for a gap smaller than the watermark band")
+	}
+	// Without drops the filesystem reading is not consulted at all.
+	used.Store(between)
+	i.droppedAtReconcile.Store(i.dropped.Load())
+	if i.needsReconcile() {
+		t.Error("a rescan is considered although the index is not lossy")
+	}
+}
